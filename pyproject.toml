@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "video-transcriber"
+version = "0.1.0"
+description = "Universal open-source CLI, Python library, and MCP server to transcribe any video URL (YouTube, Vimeo, Loom, X, 1000+ sites) or local video/audio file using captions or local Faster-Whisper."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+authors = [
+    { name = "Josefusan" },
+]
+keywords = [
+    "video",
+    "transcription",
+    "whisper",
+    "faster-whisper",
+    "youtube",
+    "yt-dlp",
+    "mcp",
+    "model-context-protocol",
+    "subtitles",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Topic :: Multimedia :: Video",
+]
+dependencies = [
+    "faster-whisper>=1.2.1",
+    "mcp>=2.0.0",
+    "youtube-transcript-api>=1.2.6",
+    "yt-dlp>=2026.12.12",
+]
+
+[project.urls]
+Homepage = "https://github.com/Josefusan/video-transcriber"
+Repository = "https://github.com/Josefusan/video-transcriber"
+Issues = "https://github.com/Josefusan/video-transcriber/issues"
+
+[project.scripts]
+transcribe = "video_transcriber.cli:main"
+video-transcriber-mcp = "video_transcriber.mcp_server:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.0",
+    "ruff>=0.15.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/video_transcriber"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
