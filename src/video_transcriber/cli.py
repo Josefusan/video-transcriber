@@ -130,7 +130,8 @@ def main(argv: list[str] | None = None) -> int:
             out_dir = args.output_dir.expanduser().resolve()
         else:
             slug = slugify(result.metadata.title)
-            vid_suffix = f"-{result.metadata.video_id}" if result.metadata.video_id else ""
+            vid = result.metadata.video_id
+            vid_suffix = f"-{vid}" if vid and slugify(vid) != slug else ""
             out_dir = Path.cwd() / "transcripts" / f"{slug}{vid_suffix}"
 
         written = write_outputs(result, out_dir, formats)

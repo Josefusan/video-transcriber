@@ -14,7 +14,12 @@ import yt_dlp
 from youtube_transcript_api import YouTubeTranscriptApi
 
 from .models import TranscriptResult, TranscriptSegment, VideoMetadata
-from .sources import extract_youtube_id, get_video_metadata, prepare_audio
+from .sources import (
+    extract_youtube_id,
+    get_video_metadata,
+    is_direct_media_url,
+    prepare_audio,
+)
 
 LogFn = Callable[[str], None]
 
@@ -204,7 +209,7 @@ def transcribe_with_whisper(
     compute_type: str = "auto",
     beam_size: int = 5,
     log: LogFn | None = None,
-) -> tuple[list[TranscriptSegment], str | None]:
+) -> tuple[list[TranscriptSegment], str | None, float | None]:
     from faster_whisper import WhisperModel
 
     if device == "auto":
@@ -246,7 +251,7 @@ def transcribe_with_whisper(
                 last_reported_pct = (pct // 10) * 10
                 log(f"  Whisper progress: {min(last_reported_pct, 100)}%")
 
-    return segments, detected_lang
+    return segments, detected_lang, float(duration) if duration is not None else None
 
 
 def transcribe_video(
@@ -309,6 +314,10 @@ def transcribe_video(
                 if mode == "captions":
                     raise RuntimeError(f"Failed to fetch YouTube captions: {exc}") from exc
                 logger(f"YouTube captions unavailable ({exc}); falling back to Whisper.")
+        elif is_direct_media_url(source):
+            if mode == "captions":
+                raise RuntimeError("Captions mode is not supported for direct media file URLs.")
+            logger("Direct media URL detected; proceeding directly to Whisper transcription.")
         else:
             with tempfile.TemporaryDirectory(prefix="vt-subs-") as tmp:
                 try:
@@ -342,7 +351,7 @@ def transcribe_video(
         audio_path = prepare_audio(source, work_dir)
         logger(f"Audio ready: {audio_path}")
 
-        segments, detected_lang = transcribe_with_whisper(
+        segments, detected_lang, whisper_duration = transcribe_with_whisper(
             audio_path,
             model_size=model_size,
             language=language,
@@ -351,6 +360,8 @@ def transcribe_video(
             beam_size=beam_size,
             log=logger,
         )
+        if metadata.duration_seconds is None and whisper_duration is not None:
+            metadata.duration_seconds = whisper_duration
         logger(f"Whisper transcription complete ({len(segments)} segments).")
         return TranscriptResult(
             metadata=metadata,

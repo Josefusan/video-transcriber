@@ -24,7 +24,12 @@ from video_transcriber.mcp_server import (
 )
 from video_transcriber.mcp_server import transcribe_video as mcp_transcribe_video
 from video_transcriber.models import TranscriptResult, TranscriptSegment, VideoMetadata
-from video_transcriber.sources import extract_youtube_id, is_url, slugify
+from video_transcriber.sources import (
+    extract_youtube_id,
+    is_direct_media_url,
+    is_url,
+    slugify,
+)
 from video_transcriber.transcribers import _parse_vtt_or_srt
 
 
@@ -50,6 +55,10 @@ def test_is_url_and_slugify() -> None:
     assert is_url("http://example.com/video")
     assert not is_url("/tmp/video.mp4")
     assert not is_url("video.mp4")
+    assert is_direct_media_url("https://cdn.example.com/clip.mp4?token=123")
+    assert is_direct_media_url("https://cdn.example.com/audio.MP3")
+    assert not is_direct_media_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert not is_direct_media_url("/tmp/video.mp4")
     assert slugify("Hello, World! 30% Reply Rate?") == "hello-world-30-reply-rate"
 
 

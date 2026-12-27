@@ -19,10 +19,34 @@ _YOUTUBE_HOSTS = {
     "www.youtu.be",
 }
 
+_DIRECT_MEDIA_EXTS = {
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".webm",
+    ".avi",
+    ".flv",
+    ".m4v",
+    ".mp3",
+    ".wav",
+    ".m4a",
+    ".flac",
+    ".ogg",
+    ".aac",
+    ".opus",
+}
+
 
 def is_url(source: str) -> bool:
     parsed = urlparse(source.strip())
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def is_direct_media_url(source: str) -> bool:
+    if not is_url(source):
+        return False
+    path = urlparse(source.strip()).path.lower()
+    return Path(path).suffix in _DIRECT_MEDIA_EXTS
 
 
 def extract_youtube_id(url: str) -> str | None:
