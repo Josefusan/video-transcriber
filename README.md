@@ -5,7 +5,7 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![MCP Server](https://img.shields.io/badge/MCP-compatible-purple.svg)](#mcp-server)
 
-Universal open-source **CLI**, **Python library**, and **MCP server** for transcribing **any** video—YouTube URLs, 1,000+ sites supported by `yt-dlp` (Vimeo, Loom, X/Twitter, TikTok, Wistia, Twitch, etc.), or local video/audio files (`.mp4`, `.mov`, `.mkv`, `.mp3`, `.wav`, `.m4a`).
+Universal open-source **CLI**, **Local Web GUI**, **Python library**, and **MCP server** for transcribing **any** video—YouTube URLs, 1,000+ sites supported by `yt-dlp` (Vimeo, Loom, X/Twitter, TikTok, Wistia, Twitch, etc.), or local video/audio files (`.mp4`, `.mov`, `.mkv`, `.mp3`, `.wav`, `.m4a`).
 
 100% local and free—no paid API keys required.
 
@@ -16,6 +16,7 @@ Universal open-source **CLI**, **Python library**, and **MCP server** for transc
   - `whisper`: Always downloads/extracts audio via `yt-dlp`/`ffmpeg` and transcribes locally with **Faster-Whisper** (VAD silence filtering, clean punctuation, works on any URL or local file).
   - `captions`: Only fetches existing captions/subtitles (fastest).
 - **Clean multi-format output:** Generates timestamped Markdown (`transcript.md`), plain text (`transcript.txt`), SubRip subtitles (`transcript.srt`), and structured JSON (`transcript.json`).
+- **Tactile Local Web GUI:** Launch `uv run video-transcriber-ui --open` for a Bencho-inspired Tailwind studio interface with URL inspection, drag-and-drop file uploads, live SSE progress pill, transcript library, in-transcript search, and one-click export.
 - **Built-in MCP server:** Expose `get_video_info`, `transcribe_video`, and `save_transcript_files` directly to Claude Desktop, Claude Code, Cursor, or any Model Context Protocol client.
 
 ## Prerequisites
@@ -77,6 +78,19 @@ By default, transcripts are saved to `./transcripts/<video-slug>/` (which is git
 | `--beam-size` | `5` | Beam size for Whisper decoding |
 | `--keep-audio` | off | Retain downloaded/extracted audio in the output folder |
 | `-q, --quiet` | off | Suppress progress output on stderr |
+
+## Local Web GUI
+
+Launch the local studio interface in your browser:
+
+```bash
+uv run video-transcriber-ui --open
+```
+
+By default it listens on `http://127.0.0.1:8420` (customize with `--port` or `--transcripts-dir`). Features include:
+- Paste any YouTube, `.mp4`, or `yt-dlp` URL—or drag-and-drop a local video/audio file.
+- Live parameter controls (strategy, Faster-Whisper model, language, auto-captions toggle) and real-time progress streaming via SSE.
+- Built-in transcript library, live search with match highlighting, light/dark mode, and one-click copy/download for `.md`, `.txt`, `.srt`, and `.json`.
 
 ## MCP Server
 

@@ -31,6 +31,7 @@ from video_transcriber.sources import (
     slugify,
 )
 from video_transcriber.transcribers import _parse_vtt_or_srt
+from video_transcriber.web import _infer_stage_and_progress, _safe_transcript_dir, create_app
 
 
 @pytest.mark.parametrize(
@@ -184,3 +185,81 @@ def test_mcp_server_tools_and_execution(tmp_path: Path) -> None:
         )
         assert set(saved["saved_files"].keys()) == {"md", "json"}
         assert Path(saved["saved_files"]["md"]).exists()
+
+
+def test_web_app_routes_and_security(tmp_path: Path) -> None:
+    import asyncio
+
+    # Path traversal guard
+    assert _safe_transcript_dir(tmp_path, "../etc") is None
+    assert _safe_transcript_dir(tmp_path, "valid-slug_1") == (tmp_path / "valid-slug_1").resolve()
+
+    stage, prog = _infer_stage_and_progress("  Whisper progress: 60%", 50)
+    assert stage == "Transcribing (60%)"
+    assert prog >= 70
+
+    # Seed a saved transcript
+    meta = VideoMetadata(
+        source="https://youtu.be/abc123",
+        title="Web UI Sample",
+        is_url=True,
+        duration_seconds=42.0,
+        video_id="abc123",
+    )
+    res = TranscriptResult(
+        metadata=meta,
+        segments=[TranscriptSegment(0.0, 4.0, "Hello web studio.")],
+        method="faster-whisper",
+        language="en",
+        model="base",
+    )
+    write_outputs(res, tmp_path / "web-ui-sample", ["md", "txt", "srt", "json"])
+
+    app = create_app(transcripts_dir=tmp_path)
+
+    async def asgi_get(path: str) -> tuple[int, bytes]:
+        status_code = 500
+        chunks: list[bytes] = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg):
+            nonlocal status_code
+            if msg["type"] == "http.response.start":
+                status_code = msg["status"]
+            elif msg["type"] == "http.response.body":
+                chunks.append(msg.get("body", b""))
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8420),
+        }
+        await app(scope, receive, send)
+        return status_code, b"".join(chunks)
+
+    code, html = asyncio.run(asgi_get("/"))
+    assert code == 200
+    assert b"Video Transcriber" in html
+
+    code, body = asyncio.run(asgi_get("/api/transcripts"))
+    assert code == 200
+    items = json.loads(body)["items"]
+    assert len(items) == 1
+    assert items[0]["slug"] == "web-ui-sample"
+
+    code, detail = asyncio.run(asgi_get("/api/transcripts/web-ui-sample"))
+    assert code == 200
+    assert "Hello web studio." in json.loads(detail)["formats"]["md"]
+
+    code, _ = asyncio.run(asgi_get("/api/transcripts/does-not-exist"))
+    assert code == 404

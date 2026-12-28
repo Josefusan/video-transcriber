@@ -38,6 +38,9 @@ classifiers = [
 dependencies = [
     "faster-whisper>=1.2.1",
     "mcp>=2.0.0",
+    "python-multipart>=0.0.20",
+    "starlette>=0.40.0",
+    "uvicorn>=0.30.0",
     "youtube-transcript-api>=1.2.6",
     "yt-dlp>=2026.12.12",
 ]
@@ -50,6 +53,7 @@ Issues = "https://github.com/Josefusan/video-transcriber/issues"
 [project.scripts]
 transcribe = "video_transcriber.cli:main"
 video-transcriber-mcp = "video_transcriber.mcp_server:main"
+video-transcriber-ui = "video_transcriber.web:main"
 
 [dependency-groups]
 dev = [

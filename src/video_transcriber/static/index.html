@@ -1,0 +1,1280 @@
+<!DOCTYPE html>
+<html lang="en" class="antialiased">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Video Transcriber — Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+  <style type="text/tailwindcss">
+    @custom-variant dark (&:where(.dark, .dark *));
+    @theme {
+      --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    }
+  </style>
+  <style>
+    :root {
+      --spring: cubic-bezier(0.22, 1, 0.36, 1);
+      --spring-bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    body {
+      font-family: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background-image: radial-gradient(rgba(113, 113, 122, 0.14) 1px, transparent 1px);
+      background-size: 22px 22px;
+    }
+
+    .dark body {
+      background-image: radial-gradient(rgba(255, 255, 255, 0.065) 1px, transparent 1px);
+    }
+
+    /* Bencho-style elevated tactile card */
+    .b-card {
+      box-shadow:
+        0 1px 2px rgba(9, 9, 11, 0.04),
+        0 8px 24px -12px rgba(9, 9, 11, 0.08);
+      transition: border-color 0.2s var(--spring), box-shadow 0.25s var(--spring), transform 0.2s var(--spring);
+    }
+    .dark .b-card {
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.04),
+        0 10px 30px -14px rgba(0, 0, 0, 0.65);
+    }
+
+    /* Tactile press */
+    .b-press {
+      transition: transform 0.15s var(--spring), background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, box-shadow 0.2s var(--spring);
+    }
+    .b-press:active:not(:disabled) {
+      transform: scale(0.975);
+    }
+
+    /* Sliding segmented control pill */
+    .seg-track {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .seg-thumb {
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      left: 0;
+      border-radius: 9px;
+      transition: transform 0.32s var(--spring), width 0.32s var(--spring);
+      pointer-events: none;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+    }
+    .dark .seg-thumb {
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+
+    /* Spring switch */
+    .b-switch-thumb {
+      transition: transform 0.3s var(--spring-bounce);
+    }
+
+    /* Dynamic Island morph */
+    #island {
+      transition: width 0.42s var(--spring), padding 0.35s var(--spring), background-color 0.25s ease, box-shadow 0.35s var(--spring);
+      box-shadow:
+        0 12px 32px -10px rgba(9, 9, 11, 0.32),
+        0 2px 6px rgba(9, 9, 11, 0.14),
+        inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    }
+
+    /* Progress bar shimmer */
+    @keyframes shimmer {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(220%); }
+    }
+    .progress-shimmer::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      width: 45%;
+      background: linear-gradient(90deg, transparent, rgba(255,255,255,0.45), transparent);
+      animation: shimmer 1.4s infinite linear;
+    }
+
+    /* Paragraph entrance */
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-fade-up {
+      animation: fadeUp 0.28s var(--spring) both;
+    }
+
+    /* Subtle scrollbar */
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(113, 113, 122, 0.24); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(113, 113, 122, 0.42); }
+
+    mark.vt-hit {
+      background: rgba(250, 204, 21, 0.38);
+      color: inherit;
+      border-radius: 3px;
+      padding: 0 2px;
+    }
+    .dark mark.vt-hit {
+      background: rgba(250, 204, 21, 0.28);
+    }
+  </style>
+</head>
+<body class="bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100 min-h-screen selection:bg-zinc-900 selection:text-white dark:selection:bg-white dark:selection:text-zinc-950">
+
+  <!-- Dynamic Island Status Pill (Bencho Signature) -->
+  <div class="fixed top-3.5 left-1/2 -translate-x-1/2 z-50 pointer-events-none flex justify-center w-full px-4">
+    <button
+      id="island"
+      type="button"
+      onclick="toggleConsoleDrawer()"
+      class="pointer-events-auto flex items-center gap-2.5 rounded-full bg-zinc-950 dark:bg-zinc-900 text-zinc-50 border border-zinc-800/90 px-3.5 py-1.5 text-xs font-medium cursor-pointer hover:bg-zinc-900 dark:hover:bg-zinc-800/90"
+      title="Click to toggle live engine console"
+    >
+      <span id="island-dot" class="relative flex h-2 w-2 shrink-0">
+        <span id="island-ping" class="hidden absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75 animate-ping"></span>
+        <span id="island-dot-core" class="relative inline-flex rounded-full h-2 w-2 bg-emerald-400"></span>
+      </span>
+      <span id="island-label" class="whitespace-nowrap tracking-tight">Ready · Local Engine</span>
+      <div id="island-bar-wrap" class="hidden w-24 h-1.5 rounded-full bg-zinc-800 overflow-hidden relative progress-shimmer">
+        <div id="island-bar" class="h-full bg-white rounded-full transition-all duration-300" style="width: 0%"></div>
+      </div>
+      <span id="island-meta" class="font-mono text-[11px] text-zinc-400 whitespace-nowrap">0 saved</span>
+    </button>
+  </div>
+
+  <!-- Top Navigation Bar -->
+  <header class="sticky top-0 z-40 backdrop-blur-md bg-zinc-50/80 dark:bg-zinc-950/80 border-b border-zinc-200/80 dark:border-zinc-800/80">
+    <div class="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-2.5">
+        <div class="w-8 h-8 rounded-xl bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-950 flex items-center justify-center shadow-sm">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+            <line x1="12" x2="12" y1="19" y2="22"/>
+          </svg>
+        </div>
+        <div class="leading-tight">
+          <div class="flex items-center gap-2">
+            <span class="font-semibold text-sm tracking-tight">Video Transcriber</span>
+            <span class="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-mono font-medium bg-zinc-200/80 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400">LOCAL</span>
+          </div>
+          <p class="hidden md:block text-[11px] text-zinc-500 dark:text-zinc-400">YouTube · MP4 · 1,000+ sites · Faster-Whisper</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button
+          id="sound-toggle"
+          type="button"
+          onclick="toggleSound()"
+          class="b-press inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700 cursor-pointer"
+          title="Toggle tactile UI sounds"
+        >
+          <svg id="sound-icon-on" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+          </svg>
+          <svg id="sound-icon-off" class="w-3.5 h-3.5 hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+            <line x1="22" x2="16" y1="9" y2="15"/>
+            <line x1="16" x2="22" y1="9" y2="15"/>
+          </svg>
+          <span class="hidden sm:inline">SFX</span>
+        </button>
+
+        <button
+          id="theme-toggle"
+          type="button"
+          onclick="toggleTheme()"
+          class="b-press inline-flex items-center justify-center w-8 h-8 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700 cursor-pointer"
+          title="Toggle light/dark theme"
+        >
+          <svg id="theme-sun" class="w-3.5 h-3.5 hidden dark:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+          </svg>
+          <svg id="theme-moon" class="w-3.5 h-3.5 block dark:hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
+        </button>
+
+        <a
+          href="https://github.com/Josefusan/video-transcriber"
+          target="_blank"
+          rel="noopener"
+          class="b-press hidden sm:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700"
+        >
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12Z"/></svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <div class="max-w-[1440px] mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+
+    <!-- Left Sidebar: Saved Transcript Library -->
+    <aside class="lg:col-span-4 xl:col-span-3 lg:sticky lg:top-20">
+      <div class="b-card rounded-2xl bg-white dark:bg-zinc-900/90 border border-zinc-200/90 dark:border-zinc-800/90 overflow-hidden">
+        <div class="p-4 border-b border-zinc-100 dark:border-zinc-800/80">
+          <div class="flex items-center justify-between mb-3">
+            <div class="flex items-center gap-2">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">Library</h2>
+              <span id="library-count" class="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-mono bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">0</span>
+            </div>
+            <button
+              type="button"
+              onclick="refreshLibrary(true)"
+              class="b-press p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+              title="Refresh library"
+            >
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>
+              </svg>
+            </button>
+          </div>
+          <div class="relative">
+            <svg class="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+            </svg>
+            <input
+              id="library-search"
+              type="text"
+              placeholder="Filter transcripts..."
+              oninput="renderLibrary()"
+              class="w-full h-9 pl-8 pr-3 rounded-xl text-xs bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 focus:outline-none focus:ring-2 focus:ring-zinc-900/10 dark:focus:ring-white/15 focus:border-zinc-400 dark:focus:border-zinc-600 transition"
+            />
+          </div>
+        </div>
+
+        <div id="library-list" class="max-h-[calc(100vh-220px)] overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800/70">
+          <!-- Populated dynamically -->
+        </div>
+      </div>
+    </aside>
+
+    <!-- Right Main Studio Column -->
+    <main class="lg:col-span-8 xl:col-span-9 space-y-5">
+
+      <!-- Composer & Tactile Control Dock -->
+      <section class="b-card rounded-2xl bg-white dark:bg-zinc-900/90 border border-zinc-200/90 dark:border-zinc-800/90 overflow-hidden">
+        <!-- Top Bar of Composer -->
+        <div class="px-5 py-3.5 border-b border-zinc-100 dark:border-zinc-800/80 flex flex-wrap items-center justify-between gap-3">
+          <!-- Sliding Segmented Control: URL vs File -->
+          <div class="seg-track p-0.5 rounded-xl bg-zinc-100 dark:bg-zinc-950 border border-zinc-200/70 dark:border-zinc-800" data-seg="inputType">
+            <div class="seg-thumb bg-white dark:bg-zinc-800"></div>
+            <button type="button" data-value="url" onclick="setInputType('url')" class="relative z-10 px-3 py-1.5 text-xs font-medium rounded-[9px] cursor-pointer transition-colors">
+              Video URL
+            </button>
+            <button type="button" data-value="file" onclick="setInputType('file')" class="relative z-10 px-3 py-1.5 text-xs font-medium rounded-[9px] cursor-pointer transition-colors">
+              Upload Media
+            </button>
+          </div>
+
+          <!-- Sliding Segmented Control: Mode -->
+          <div class="flex items-center gap-2">
+            <span class="text-[11px] font-medium text-zinc-400 hidden sm:inline">Strategy</span>
+            <div class="seg-track p-0.5 rounded-xl bg-zinc-100 dark:bg-zinc-950 border border-zinc-200/70 dark:border-zinc-800" data-seg="mode">
+              <div class="seg-thumb bg-white dark:bg-zinc-800"></div>
+              <button type="button" data-value="auto" onclick="setMode('auto')" class="relative z-10 px-3 py-1.5 text-xs font-medium rounded-[9px] cursor-pointer transition-colors">Auto</button>
+              <button type="button" data-value="captions" onclick="setMode('captions')" class="relative z-10 px-3 py-1.5 text-xs font-medium rounded-[9px] cursor-pointer transition-colors">Captions</button>
+              <button type="button" data-value="whisper" onclick="setMode('whisper')" class="relative z-10 px-3 py-1.5 text-xs font-medium rounded-[9px] cursor-pointer transition-colors">Whisper</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Input Body -->
+        <div class="p-5 space-y-4">
+          <!-- URL Panel -->
+          <div id="panel-url" class="space-y-3">
+            <div class="flex flex-col sm:flex-row gap-2.5">
+              <div class="relative flex-1">
+                <svg class="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+                </svg>
+                <input
+                  id="source-input"
+                  type="text"
+                  placeholder="Paste YouTube, Vimeo, Loom, X, direct .mp4 URL, or local file path..."
+                  onkeydown="if(event.key==='Enter'){event.preventDefault();startTranscription();}"
+                  class="w-full h-11 pl-10 pr-16 rounded-xl text-sm bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 focus:outline-none focus:ring-2 focus:ring-zinc-900/12 dark:focus:ring-white/15 focus:border-zinc-400 dark:focus:border-zinc-600 transition font-normal placeholder:text-zinc-400"
+                />
+                <kbd class="hidden sm:inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono text-zinc-400 bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-md absolute right-3 top-1/2 -translate-y-1/2">⌘K</kbd>
+              </div>
+              <div class="flex gap-2">
+                <button
+                  id="btn-inspect"
+                  type="button"
+                  onclick="inspectUrl()"
+                  class="b-press h-11 px-4 rounded-xl text-xs font-medium border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800/80 cursor-pointer whitespace-nowrap"
+                >
+                  Inspect
+                </button>
+                <button
+                  id="btn-transcribe"
+                  type="button"
+                  onclick="startTranscription()"
+                  class="b-press h-11 px-5 rounded-xl text-xs font-semibold bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 hover:bg-zinc-800 dark:hover:bg-zinc-200 shadow-sm cursor-pointer inline-flex items-center gap-2 whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="6 3 20 12 6 21 6 3"/>
+                  </svg>
+                  <span id="btn-transcribe-label">Transcribe</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Inspected Metadata Preview Card -->
+            <div id="inspect-preview" class="hidden animate-fade-up rounded-xl bg-zinc-50 dark:bg-zinc-950/80 border border-zinc-200/80 dark:border-zinc-800 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div class="min-w-0">
+                <div id="inspect-title" class="font-medium text-zinc-900 dark:text-zinc-100 truncate"></div>
+                <div id="inspect-sub" class="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono mt-0.5"></div>
+              </div>
+              <button type="button" onclick="clearInspect()" class="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 p-1 cursor-pointer">✕</button>
+            </div>
+          </div>
+
+          <!-- File Upload Panel -->
+          <div id="panel-file" class="hidden space-y-3">
+            <label
+              id="dropzone"
+              for="file-input"
+              class="flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 hover:border-zinc-400 dark:hover:border-zinc-600 px-6 py-7 text-center cursor-pointer transition-all"
+            >
+              <div class="w-10 h-10 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-center justify-center shadow-xs">
+                <svg class="w-5 h-5 text-zinc-600 dark:text-zinc-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>
+                </svg>
+              </div>
+              <div>
+                <p id="file-label" class="text-sm font-medium text-zinc-800 dark:text-zinc-200">Drop a video or audio file here, or click to browse</p>
+                <p id="file-sub" class="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">Supports MP4, MOV, MKV, WebM, MP3, WAV, M4A, FLAC</p>
+              </div>
+              <input id="file-input" type="file" accept="video/*,audio/*,.mp4,.mov,.mkv,.webm,.mp3,.wav,.m4a,.flac,.ogg" class="hidden" onchange="onFileSelected(this.files[0])" />
+            </label>
+            <div class="flex justify-end">
+              <button
+                id="btn-transcribe-file"
+                type="button"
+                onclick="startTranscription()"
+                disabled
+                class="b-press h-10 px-5 rounded-xl text-xs font-semibold bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 hover:bg-zinc-800 dark:hover:bg-zinc-200 shadow-sm cursor-pointer inline-flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="6 3 20 12 6 21 6 3"/>
+                </svg>
+                <span>Transcribe Uploaded File</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Bencho-style Live Parameter Dock -->
+          <div class="pt-3 border-t border-zinc-100 dark:border-zinc-800/80 flex flex-wrap items-center justify-between gap-4">
+            <!-- Model Selector Pills -->
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-[11px] font-medium text-zinc-400">Whisper Model</span>
+              <div class="inline-flex flex-wrap items-center gap-1" id="model-pills">
+                <button type="button" data-model="tiny" onclick="setModel('tiny')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer">tiny</button>
+                <button type="button" data-model="base" onclick="setModel('base')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer">base</button>
+                <button type="button" data-model="small" onclick="setModel('small')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer">small</button>
+                <button type="button" data-model="medium" onclick="setModel('medium')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer">medium</button>
+                <button type="button" data-model="large-v3" onclick="setModel('large-v3')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer">large-v3</button>
+              </div>
+            </div>
+
+            <!-- Right Parameter Controls -->
+            <div class="flex flex-wrap items-center gap-4">
+              <!-- Language -->
+              <label class="inline-flex items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                <span>Lang</span>
+                <input
+                  id="language-input"
+                  type="text"
+                  placeholder="auto"
+                  class="w-16 h-7 px-2 rounded-lg text-[11px] font-mono text-center bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600"
+                />
+              </label>
+
+              <!-- Tactile Spring Switch: Auto-captions -->
+              <button
+                id="auto-cap-switch"
+                type="button"
+                role="switch"
+                aria-checked="true"
+                onclick="toggleAutoCaptions()"
+                class="inline-flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-300 cursor-pointer select-none"
+              >
+                <span>Auto-captions</span>
+                <span id="auto-cap-track" class="relative inline-flex h-5 w-9 items-center rounded-full bg-zinc-900 dark:bg-zinc-100 transition-colors p-0.5">
+                  <span id="auto-cap-thumb" class="b-switch-thumb inline-block h-4 w-4 rounded-full bg-white dark:bg-zinc-950 shadow-xs translate-x-4"></span>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Collapsible Live Engine Console -->
+        <div id="console-drawer" class="hidden border-t border-zinc-200/80 dark:border-zinc-800 bg-zinc-950 text-zinc-200">
+          <div class="px-4 py-2 border-b border-zinc-800/80 flex items-center justify-between text-[11px] font-mono text-zinc-400">
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full bg-emerald-400" id="console-status-dot"></span>
+              <span id="console-title">Engine Console</span>
+            </div>
+            <button type="button" onclick="toggleConsoleDrawer(false)" class="hover:text-white cursor-pointer">Hide</button>
+          </div>
+          <pre id="console-logs" class="px-4 py-3 text-[11px] leading-relaxed font-mono max-h-44 overflow-y-auto whitespace-pre-wrap text-zinc-300"></pre>
+        </div>
+      </section>
+
+      <!-- Transcript Studio Reader -->
+      <section id="reader-card" class="b-card rounded-2xl bg-white dark:bg-zinc-900/90 border border-zinc-200/90 dark:border-zinc-800/90 overflow-hidden min-h-[420px] flex flex-col">
+        <!-- Empty State -->
+        <div id="reader-empty" class="flex-1 flex flex-col items-center justify-center p-12 text-center">
+          <div class="w-12 h-12 rounded-2xl bg-zinc-100 dark:bg-zinc-800/80 border border-zinc-200/70 dark:border-zinc-700/70 flex items-center justify-center mb-4">
+            <svg class="w-5 h-5 text-zinc-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/><line x1="10" x2="8" y1="9" y2="9"/>
+            </svg>
+          </div>
+          <h3 class="text-sm font-semibold text-zinc-900 dark:text-zinc-100">No transcript selected</h3>
+          <p class="text-xs text-zinc-500 dark:text-zinc-400 mt-1 max-w-sm">
+            Paste any YouTube, MP4, or video link above, upload a local recording, or pick a saved transcript from the library.
+          </p>
+        </div>
+
+        <!-- Loaded Transcript View -->
+        <div id="reader-content" class="hidden flex-1 flex flex-col">
+          <!-- Metadata Header -->
+          <div class="p-5 border-b border-zinc-100 dark:border-zinc-800/80 space-y-3">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="min-w-0 flex-1">
+                <h1 id="tr-title" class="text-lg font-semibold tracking-tight text-zinc-950 dark:text-zinc-50 break-words"></h1>
+                <div id="tr-badges" class="flex flex-wrap items-center gap-1.5 mt-2"></div>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button
+                  id="btn-copy-all"
+                  type="button"
+                  onclick="copyCurrentView()"
+                  class="b-press h-8 px-3 rounded-lg text-xs font-medium bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 hover:bg-zinc-800 dark:hover:bg-zinc-200 cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>
+                  </svg>
+                  <span id="copy-all-label">Copy</span>
+                </button>
+                <div class="inline-flex items-center rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 p-0.5" id="download-links"></div>
+              </div>
+            </div>
+
+            <!-- View Tabs + In-Transcript Search -->
+            <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div class="seg-track p-0.5 rounded-xl bg-zinc-100 dark:bg-zinc-950 border border-zinc-200/70 dark:border-zinc-800" data-seg="viewFormat">
+                <div class="seg-thumb bg-white dark:bg-zinc-800"></div>
+                <button type="button" data-value="formatted" onclick="setViewFormat('formatted')" class="relative z-10 px-2.5 py-1 text-xs font-medium rounded-[9px] cursor-pointer transition-colors">Formatted</button>
+                <button type="button" data-value="md" onclick="setViewFormat('md')" class="relative z-10 px-2.5 py-1 text-xs font-medium rounded-[9px] cursor-pointer transition-colors">Markdown</button>
+                <button type="button" data-value="txt" onclick="setViewFormat('txt')" class="relative z-10 px-2.5 py-1 text-xs font-medium rounded-[9px] cursor-pointer transition-colors">Text</button>
+                <button type="button" data-value="srt" onclick="setViewFormat('srt')" class="relative z-10 px-2.5 py-1 text-xs font-medium rounded-[9px] cursor-pointer transition-colors">SRT</button>
+                <button type="button" data-value="json" onclick="setViewFormat('json')" class="relative z-10 px-2.5 py-1 text-xs font-medium rounded-[9px] cursor-pointer transition-colors">JSON</button>
+              </div>
+
+              <div class="relative flex-1 sm:flex-initial sm:w-64">
+                <svg class="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+                </svg>
+                <input
+                  id="transcript-search"
+                  type="text"
+                  placeholder="Search transcript... (/)"
+                  oninput="renderTranscriptBody()"
+                  class="w-full h-8 pl-8 pr-14 rounded-xl text-xs bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600 transition"
+                />
+                <span id="search-hits" class="hidden absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-mono text-zinc-500"></span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Transcript Body -->
+          <div id="tr-body" class="p-5 sm:p-6 overflow-y-auto max-h-[68vh]"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-root" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <script>
+    // ---------- State ----------
+    const state = {
+      inputType: 'url',
+      mode: 'auto',
+      model: 'base',
+      allowAutoCaptions: true,
+      viewFormat: 'formatted',
+      soundEnabled: true,
+      selectedFile: null,
+      library: [],
+      activeSlug: null,
+      activeTranscript: null,
+      activeJobId: null,
+      eventSource: null,
+      consoleOpen: false,
+    };
+
+    // ---------- Bencho-inspired Web Audio Micro-SFX ----------
+    let audioCtx = null;
+    function getAudioCtx() {
+      if (!audioCtx) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (Ctx) audioCtx = new Ctx();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+      return audioCtx;
+    }
+
+    function playSfx(type = 'tick') {
+      if (!state.soundEnabled) return;
+      try {
+        const ctx = getAudioCtx();
+        if (!ctx) return;
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+
+        if (type === 'tick') {
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(680, now);
+          osc.frequency.exponentialRampToValueAtTime(320, now + 0.032);
+          gain.gain.setValueAtTime(0.035, now);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.035);
+          osc.start(now);
+          osc.stop(now + 0.038);
+        } else if (type === 'copy') {
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(520, now);
+          osc.frequency.exponentialRampToValueAtTime(880, now + 0.06);
+          gain.gain.setValueAtTime(0.04, now);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
+          osc.start(now);
+          osc.stop(now + 0.085);
+        } else if (type === 'done') {
+          [523.25, 659.25, 783.99].forEach((freq, i) => {
+            const o = ctx.createOscillator();
+            const g = ctx.createGain();
+            o.type = 'sine';
+            o.frequency.setValueAtTime(freq, now + i * 0.075);
+            g.gain.setValueAtTime(0.045, now + i * 0.075);
+            g.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.075 + 0.24);
+            o.connect(g);
+            g.connect(ctx.destination);
+            o.start(now + i * 0.075);
+            o.stop(now + i * 0.075 + 0.25);
+          });
+        } else if (type === 'error') {
+          osc.type = 'sawtooth';
+          osc.frequency.setValueAtTime(220, now);
+          osc.frequency.linearRampToValueAtTime(160, now + 0.14);
+          gain.gain.setValueAtTime(0.03, now);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+          osc.start(now);
+          osc.stop(now + 0.17);
+        }
+      } catch {}
+    }
+
+    // ---------- Theme & Sound Toggles ----------
+    function initTheme() {
+      const saved = localStorage.getItem('vt-theme');
+      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      if (saved === 'dark' || (!saved && prefersDark)) {
+        document.documentElement.classList.add('dark');
+      }
+      const savedSound = localStorage.getItem('vt-sfx');
+      if (savedSound === 'off') {
+        state.soundEnabled = false;
+        updateSoundIcon();
+      }
+    }
+
+    function toggleTheme() {
+      playSfx('tick');
+      const isDark = document.documentElement.classList.toggle('dark');
+      localStorage.setItem('vt-theme', isDark ? 'dark' : 'light');
+    }
+
+    function toggleSound() {
+      state.soundEnabled = !state.soundEnabled;
+      localStorage.setItem('vt-sfx', state.soundEnabled ? 'on' : 'off');
+      updateSoundIcon();
+      if (state.soundEnabled) playSfx('tick');
+    }
+
+    function updateSoundIcon() {
+      document.getElementById('sound-icon-on').classList.toggle('hidden', !state.soundEnabled);
+      document.getElementById('sound-icon-off').classList.toggle('hidden', state.soundEnabled);
+    }
+
+    // ---------- Sliding Segmented Controls ----------
+    function updateSegment(segName, value) {
+      const track = document.querySelector(`[data-seg="${segName}"]`);
+      if (!track) return;
+      const thumb = track.querySelector('.seg-thumb');
+      const buttons = track.querySelectorAll('button[data-value]');
+      buttons.forEach((btn) => {
+        const active = btn.dataset.value === value;
+        btn.classList.toggle('text-zinc-950', active);
+        btn.classList.toggle('dark:text-zinc-50', active);
+        btn.classList.toggle('text-zinc-500', !active);
+        btn.classList.toggle('dark:text-zinc-400', !active);
+        if (active && thumb) {
+          thumb.style.width = `${btn.offsetWidth}px`;
+          thumb.style.transform = `translateX(${btn.offsetLeft}px)`;
+        }
+      });
+    }
+
+    function syncAllSegments() {
+      updateSegment('inputType', state.inputType);
+      updateSegment('mode', state.mode);
+      updateSegment('viewFormat', state.viewFormat);
+    }
+
+    function setInputType(val) {
+      if (state.inputType === val) return;
+      playSfx('tick');
+      state.inputType = val;
+      document.getElementById('panel-url').classList.toggle('hidden', val !== 'url');
+      document.getElementById('panel-file').classList.toggle('hidden', val !== 'file');
+      updateSegment('inputType', val);
+    }
+
+    function setMode(val) {
+      if (state.mode === val) return;
+      playSfx('tick');
+      state.mode = val;
+      updateSegment('mode', val);
+    }
+
+    function setModel(val) {
+      playSfx('tick');
+      state.model = val;
+      document.querySelectorAll('#model-pills button').forEach((btn) => {
+        const active = btn.dataset.model === val;
+        btn.className = active
+          ? 'b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-950 border-zinc-950 dark:border-zinc-100 shadow-xs'
+          : 'b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700';
+      });
+    }
+
+    function toggleAutoCaptions() {
+      playSfx('tick');
+      state.allowAutoCaptions = !state.allowAutoCaptions;
+      const sw = document.getElementById('auto-cap-switch');
+      const track = document.getElementById('auto-cap-track');
+      const thumb = document.getElementById('auto-cap-thumb');
+      sw.setAttribute('aria-checked', String(state.allowAutoCaptions));
+      track.classList.toggle('bg-zinc-900', state.allowAutoCaptions);
+      track.classList.toggle('dark:bg-zinc-100', state.allowAutoCaptions);
+      track.classList.toggle('bg-zinc-200', !state.allowAutoCaptions);
+      track.classList.toggle('dark:bg-zinc-800', !state.allowAutoCaptions);
+      thumb.classList.toggle('translate-x-4', state.allowAutoCaptions);
+      thumb.classList.toggle('translate-x-0', !state.allowAutoCaptions);
+    }
+
+    function setViewFormat(val) {
+      playSfx('tick');
+      state.viewFormat = val;
+      updateSegment('viewFormat', val);
+      renderTranscriptBody();
+    }
+
+    // ---------- Dynamic Island & Console ----------
+    function updateIsland({ label, meta, status = 'idle', progress = null }) {
+      const dot = document.getElementById('island-dot-core');
+      const ping = document.getElementById('island-ping');
+      const labelEl = document.getElementById('island-label');
+      const barWrap = document.getElementById('island-bar-wrap');
+      const bar = document.getElementById('island-bar');
+      const metaEl = document.getElementById('island-meta');
+
+      if (label !== undefined) labelEl.textContent = label;
+      if (meta !== undefined) metaEl.textContent = meta;
+
+      dot.className = 'relative inline-flex rounded-full h-2 w-2';
+      ping.className = 'hidden absolute inline-flex h-full w-full rounded-full opacity-75 animate-ping';
+
+      if (status === 'running') {
+        dot.classList.add('bg-amber-400');
+        ping.classList.remove('hidden');
+        ping.classList.add('bg-amber-400');
+        barWrap.classList.remove('hidden');
+        if (progress !== null) bar.style.width = `${Math.max(4, Math.min(100, progress))}%`;
+      } else if (status === 'error') {
+        dot.classList.add('bg-rose-500');
+        barWrap.classList.add('hidden');
+      } else {
+        dot.classList.add('bg-emerald-400');
+        barWrap.classList.add('hidden');
+      }
+    }
+
+    function toggleConsoleDrawer(forceState) {
+      const drawer = document.getElementById('console-drawer');
+      state.consoleOpen = typeof forceState === 'boolean' ? forceState : !state.consoleOpen;
+      drawer.classList.toggle('hidden', !state.consoleOpen);
+    }
+
+    function appendConsoleLog(line) {
+      const pre = document.getElementById('console-logs');
+      pre.textContent += (pre.textContent ? '\n' : '') + line;
+      pre.scrollTop = pre.scrollHeight;
+    }
+
+    // ---------- Toast ----------
+    function showToast(message, tone = 'default') {
+      const root = document.getElementById('toast-root');
+      const el = document.createElement('div');
+      const toneClass =
+        tone === 'error'
+          ? 'bg-rose-600 text-white border-rose-500'
+          : tone === 'success'
+          ? 'bg-emerald-600 text-white border-emerald-500'
+          : 'bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-950 border-zinc-800 dark:border-zinc-200';
+      el.className = `pointer-events-auto animate-fade-up px-3.5 py-2 rounded-xl border text-xs font-medium shadow-lg ${toneClass}`;
+      el.textContent = message;
+      root.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(4px)';
+        el.style.transition = 'all 0.2s ease';
+        setTimeout(() => el.remove(), 220);
+      }, 2800);
+    }
+
+    // ---------- File Dropzone ----------
+    function onFileSelected(file) {
+      if (!file) return;
+      playSfx('tick');
+      state.selectedFile = file;
+      const mb = (file.size / (1024 * 1024)).toFixed(1);
+      document.getElementById('file-label').textContent = file.name;
+      document.getElementById('file-sub').textContent = `${mb} MB · Ready to transcribe locally with Faster-Whisper`;
+      document.getElementById('btn-transcribe-file').disabled = false;
+    }
+
+    function initDropzone() {
+      const dz = document.getElementById('dropzone');
+      ['dragenter', 'dragover'].forEach((ev) => {
+        dz.addEventListener(ev, (e) => {
+          e.preventDefault();
+          dz.classList.add('border-zinc-900', 'dark:border-zinc-100', 'bg-zinc-100/80', 'dark:bg-zinc-900');
+        });
+      });
+      ['dragleave', 'drop'].forEach((ev) => {
+        dz.addEventListener(ev, (e) => {
+          e.preventDefault();
+          dz.classList.remove('border-zinc-900', 'dark:border-zinc-100', 'bg-zinc-100/80', 'dark:bg-zinc-900');
+        });
+      });
+      dz.addEventListener('drop', (e) => {
+        const file = e.dataTransfer?.files?.[0];
+        if (file) onFileSelected(file);
+      });
+    }
+
+    // ---------- Inspect URL ----------
+    async function inspectUrl() {
+      const source = document.getElementById('source-input').value.trim();
+      if (!source) {
+        showToast('Paste a video URL first.', 'error');
+        return;
+      }
+      playSfx('tick');
+      const btn = document.getElementById('btn-inspect');
+      btn.disabled = true;
+      btn.textContent = 'Inspecting…';
+      try {
+        const res = await fetch('/api/inspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not inspect source');
+
+        document.getElementById('inspect-title').textContent = data.title || source;
+        const parts = [
+          data.channel,
+          data.duration_formatted ? `Duration ${data.duration_formatted}` : null,
+          data.extractor,
+          data.upload_date,
+        ].filter(Boolean);
+        document.getElementById('inspect-sub').textContent = parts.join(' · ') || 'Ready to transcribe';
+        document.getElementById('inspect-preview').classList.remove('hidden');
+        playSfx('copy');
+      } catch (err) {
+        playSfx('error');
+        showToast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Inspect';
+      }
+    }
+
+    function clearInspect() {
+      document.getElementById('inspect-preview').classList.add('hidden');
+    }
+
+    // ---------- Start Transcription Job ----------
+    async function startTranscription() {
+      if (state.activeJobId) {
+        showToast('A transcription is already running.');
+        return;
+      }
+
+      const language = document.getElementById('language-input').value.trim();
+      let res;
+
+      try {
+        playSfx('tick');
+        setBusy(true);
+        document.getElementById('console-logs').textContent = '';
+        toggleConsoleDrawer(true);
+        updateIsland({ label: 'Starting job…', status: 'running', progress: 6, meta: state.model });
+
+        if (state.inputType === 'file') {
+          if (!state.selectedFile) throw new Error('Select a video or audio file first.');
+          const fd = new FormData();
+          fd.append('file', state.selectedFile);
+          fd.append('mode', state.mode === 'captions' ? 'whisper' : state.mode);
+          fd.append('model', state.model);
+          fd.append('language', language);
+          fd.append('allow_auto_captions', String(state.allowAutoCaptions));
+          res = await fetch('/api/jobs', { method: 'POST', body: fd });
+        } else {
+          const source = document.getElementById('source-input').value.trim();
+          if (!source) throw new Error('Enter a video URL or local file path.');
+          res = await fetch('/api/jobs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              source,
+              mode: state.mode,
+              model: state.model,
+              language: language || null,
+              allow_auto_captions: state.allowAutoCaptions,
+            }),
+          });
+        }
+
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to start job');
+
+        state.activeJobId = data.job_id;
+        subscribeToJob(data.job_id);
+      } catch (err) {
+        playSfx('error');
+        showToast(err.message, 'error');
+        updateIsland({ label: 'Error', status: 'error', meta: `${state.library.length} saved` });
+        setBusy(false);
+      }
+    }
+
+    function subscribeToJob(jobId) {
+      if (state.eventSource) state.eventSource.close();
+      const es = new EventSource(`/api/jobs/${jobId}/events`);
+      state.eventSource = es;
+
+      es.onmessage = async (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'state') {
+          document.getElementById('console-logs').textContent = (msg.logs || []).join('\n');
+          updateIsland({
+            label: msg.stage || 'Running',
+            status: msg.status === 'error' ? 'error' : msg.status === 'completed' ? 'idle' : 'running',
+            progress: msg.progress || 8,
+            meta: `${msg.progress || 0}%`,
+          });
+        } else if (msg.type === 'log') {
+          appendConsoleLog(msg.message);
+          updateIsland({
+            label: msg.stage || 'Working…',
+            status: 'running',
+            progress: msg.progress || 20,
+            meta: `${msg.progress || 0}%`,
+          });
+        } else if (msg.type === 'complete') {
+          es.close();
+          state.eventSource = null;
+          state.activeJobId = null;
+          setBusy(false);
+          playSfx('done');
+          showToast('Transcription complete!', 'success');
+          await refreshLibrary(false);
+          if (msg.transcript) {
+            setActiveTranscript(msg.transcript);
+          } else if (msg.slug) {
+            await openTranscript(msg.slug);
+          }
+          updateIsland({
+            label: 'Ready · Local Engine',
+            status: 'idle',
+            meta: `${state.library.length} saved`,
+          });
+        } else if (msg.type === 'error') {
+          es.close();
+          state.eventSource = null;
+          state.activeJobId = null;
+          setBusy(false);
+          playSfx('error');
+          appendConsoleLog(`ERROR: ${msg.error}`);
+          showToast(msg.error || 'Transcription failed', 'error');
+          updateIsland({
+            label: 'Failed · See Console',
+            status: 'error',
+            meta: `${state.library.length} saved`,
+          });
+        }
+      };
+
+      es.onerror = () => {
+        if (state.activeJobId) {
+          es.close();
+          state.eventSource = null;
+          state.activeJobId = null;
+          setBusy(false);
+          updateIsland({ label: 'Connection lost', status: 'error', meta: `${state.library.length} saved` });
+        }
+      };
+    }
+
+    function setBusy(busy) {
+      document.getElementById('btn-transcribe').disabled = busy;
+      document.getElementById('btn-transcribe-file').disabled = busy || !state.selectedFile;
+      document.getElementById('btn-transcribe-label').textContent = busy ? 'Working…' : 'Transcribe';
+      const dot = document.getElementById('console-status-dot');
+      dot.className = busy
+        ? 'w-2 h-2 rounded-full bg-amber-400 animate-pulse'
+        : 'w-2 h-2 rounded-full bg-emerald-400';
+    }
+
+    // ---------- Library ----------
+    async function refreshLibrary(playSound = false) {
+      if (playSound) playSfx('tick');
+      try {
+        const res = await fetch('/api/transcripts');
+        const data = await res.json();
+        state.library = data.items || [];
+        document.getElementById('library-count').textContent = String(state.library.length);
+        if (!state.activeJobId) {
+          updateIsland({ label: 'Ready · Local Engine', status: 'idle', meta: `${state.library.length} saved` });
+        }
+        renderLibrary();
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    function renderLibrary() {
+      const container = document.getElementById('library-list');
+      const q = document.getElementById('library-search').value.trim().toLowerCase();
+      const filtered = state.library.filter((item) => {
+        if (!q) return true;
+        return (
+          (item.title || '').toLowerCase().includes(q) ||
+          (item.channel || '').toLowerCase().includes(q) ||
+          (item.slug || '').toLowerCase().includes(q)
+        );
+      });
+
+      if (!filtered.length) {
+        container.innerHTML = `
+          <div class="p-6 text-center text-xs text-zinc-400">
+            ${state.library.length ? 'No matching transcripts.' : 'Your transcribed videos will appear here.'}
+          </div>`;
+        return;
+      }
+
+      container.innerHTML = filtered
+        .map((item) => {
+          const active = item.slug === state.activeSlug;
+          const methodBadge = (item.method || '').includes('whisper')
+            ? `Whisper${item.model ? ' · ' + item.model : ''}`
+            : item.method
+            ? 'Captions'
+            : 'Saved';
+          return `
+            <div
+              onclick="openTranscript('${escapeAttr(item.slug)}')"
+              class="group px-4 py-3 cursor-pointer transition-colors relative ${
+                active
+                  ? 'bg-zinc-100/90 dark:bg-zinc-800/80'
+                  : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/40'
+              }"
+            >
+              ${active ? '<span class="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-zinc-950 dark:bg-white"></span>' : ''}
+              <div class="flex items-start justify-between gap-2">
+                <p class="text-xs font-medium text-zinc-900 dark:text-zinc-100 line-clamp-2 leading-snug">${escapeHtml(item.title || item.slug)}</p>
+                <button
+                  type="button"
+                  onclick="event.stopPropagation(); deleteTranscript('${escapeAttr(item.slug)}')"
+                  class="opacity-0 group-hover:opacity-100 p-1 rounded-md text-zinc-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer shrink-0"
+                  title="Delete transcript"
+                >
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                </button>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 mt-1.5 text-[10px] font-mono text-zinc-500 dark:text-zinc-400">
+                ${item.duration_formatted ? `<span>${escapeHtml(item.duration_formatted)}</span><span>·</span>` : ''}
+                <span>${item.word_count.toLocaleString()} words</span>
+                <span>·</span>
+                <span class="px-1.5 py-0.2 rounded bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">${escapeHtml(methodBadge)}</span>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    async function openTranscript(slug) {
+      playSfx('tick');
+      try {
+        const res = await fetch(`/api/transcripts/${encodeURIComponent(slug)}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not load transcript');
+        setActiveTranscript(data);
+      } catch (err) {
+        playSfx('error');
+        showToast(err.message, 'error');
+      }
+    }
+
+    async function deleteTranscript(slug) {
+      playSfx('tick');
+      try {
+        const res = await fetch(`/api/transcripts/${encodeURIComponent(slug)}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error('Failed to delete');
+        if (state.activeSlug === slug) {
+          state.activeSlug = null;
+          state.activeTranscript = null;
+          document.getElementById('reader-content').classList.add('hidden');
+          document.getElementById('reader-empty').classList.remove('hidden');
+        }
+        await refreshLibrary(false);
+        showToast('Transcript deleted');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+
+    // ---------- Reader Rendering ----------
+    function setActiveTranscript(data) {
+      state.activeSlug = data.slug;
+      state.activeTranscript = data;
+      renderLibrary();
+
+      document.getElementById('reader-empty').classList.add('hidden');
+      document.getElementById('reader-content').classList.remove('hidden');
+
+      const meta = data.metadata || {};
+      document.getElementById('tr-title').textContent = meta.title || data.slug;
+
+      const readMin = Math.max(1, Math.round((data.word_count || 0) / 220));
+      const badges = [];
+      if (meta.channel) badges.push(`<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">${escapeHtml(meta.channel)}</span>`);
+      if (meta.duration_formatted) badges.push(`<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">${escapeHtml(meta.duration_formatted)}</span>`);
+      badges.push(`<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">${(data.word_count || 0).toLocaleString()} words · ~${readMin}m read</span>`);
+      if (data.method) {
+        const label = data.model ? `${data.method} (${data.model})` : data.method;
+        badges.push(`<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60">${escapeHtml(label)}</span>`);
+      }
+      if (data.language) badges.push(`<span class="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono uppercase bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">${escapeHtml(data.language)}</span>`);
+      const srcUrl = meta.webpage_url || (meta.is_url ? meta.source : null);
+      if (srcUrl) {
+        badges.push(`<a href="${escapeAttr(srcUrl)}" target="_blank" rel="noopener" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white border border-zinc-200 dark:border-zinc-800 hover:border-zinc-300">Source ↗</a>`);
+      }
+      document.getElementById('tr-badges').innerHTML = badges.join('');
+
+      const avail = data.available_formats || ['md', 'txt', 'srt', 'json'];
+      document.getElementById('download-links').innerHTML = avail
+        .map(
+          (fmt) => `
+            <a
+              href="/api/transcripts/${encodeURIComponent(data.slug)}/download/${fmt}"
+              onclick="playSfx('tick')"
+              class="px-2 py-1 rounded-md text-[11px] font-mono text-zinc-600 dark:text-zinc-300 hover:bg-white dark:hover:bg-zinc-800 hover:text-zinc-950 dark:hover:text-white transition"
+              title="Download .${fmt}"
+            >.${fmt}</a>
+          `
+        )
+        .join('');
+
+      requestAnimationFrame(() => updateSegment('viewFormat', state.viewFormat));
+      renderTranscriptBody();
+    }
+
+    function parseMarkdownParagraphs(mdText) {
+      const lines = (mdText || '').split('\n');
+      const paras = [];
+      const re = /^\*\*\[([0-9:]+)\]\*\*\s*(.+)$/;
+      for (const line of lines) {
+        const m = line.match(re);
+        if (m) paras.push({ ts: m[1], text: m[2] });
+      }
+      return paras;
+    }
+
+    function highlightText(text, query) {
+      const safe = escapeHtml(text);
+      if (!query) return { html: safe, count: 0 };
+      const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const rx = new RegExp(`(${escaped})`, 'gi');
+      let count = 0;
+      const html = safe.replace(rx, (m) => {
+        count += 1;
+        return `<mark class="vt-hit">${m}</mark>`;
+      });
+      return { html, count };
+    }
+
+    let renderedParagraphs = [];
+
+    function copyParagraph(idx) {
+      const p = renderedParagraphs[idx];
+      if (p) copyText(p.text);
+    }
+
+    function renderTranscriptBody() {
+      const data = state.activeTranscript;
+      if (!data) return;
+      const body = document.getElementById('tr-body');
+      const query = document.getElementById('transcript-search').value.trim();
+      const hitsEl = document.getElementById('search-hits');
+
+      if (state.viewFormat === 'formatted') {
+        const paras = parseMarkdownParagraphs(data.formats?.md || '');
+        renderedParagraphs = paras;
+        let totalHits = 0;
+        const rows = paras
+          .map((p, idx) => {
+            const { html, count } = highlightText(p.text, query);
+            totalHits += count;
+            if (query && count === 0) return '';
+            return `
+              <div class="group relative flex gap-3.5 py-3 px-3 -mx-3 rounded-xl hover:bg-zinc-50 dark:hover:bg-zinc-800/40 transition-colors animate-fade-up" style="animation-delay:${Math.min(idx * 12, 180)}ms">
+                <span class="shrink-0 mt-0.5 px-2 py-0.5 h-fit rounded-md font-mono text-[11px] font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 select-none">${escapeHtml(p.ts)}</span>
+                <p class="text-[14px] leading-[1.7] text-zinc-800 dark:text-zinc-200 flex-1 pr-6">${html}</p>
+                <button
+                  type="button"
+                  onclick="copyParagraph(${idx})"
+                  class="opacity-0 group-hover:opacity-100 absolute right-2.5 top-2.5 p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-700/70 transition cursor-pointer"
+                  title="Copy paragraph"
+                >
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                </button>
+              </div>
+            `;
+          })
+          .filter(Boolean);
+
+        if (query) {
+          hitsEl.textContent = `${totalHits} hit${totalHits === 1 ? '' : 's'}`;
+          hitsEl.classList.remove('hidden');
+        } else {
+          hitsEl.classList.add('hidden');
+        }
+
+        body.innerHTML = rows.length
+          ? `<div class="space-y-0.5">${rows.join('')}</div>`
+          : `<div class="py-12 text-center text-xs text-zinc-400">No paragraphs match "${escapeHtml(query)}".</div>`;
+        return;
+      }
+
+      const raw = (data.formats && data.formats[state.viewFormat]) || '';
+      const { html, count } = highlightText(raw, query);
+      if (query) {
+        hitsEl.textContent = `${count} hit${count === 1 ? '' : 's'}`;
+        hitsEl.classList.remove('hidden');
+      } else {
+        hitsEl.classList.add('hidden');
+      }
+      body.innerHTML = `<pre class="text-xs leading-relaxed font-mono whitespace-pre-wrap break-words text-zinc-700 dark:text-zinc-300 bg-zinc-50 dark:bg-zinc-950/80 border border-zinc-200/70 dark:border-zinc-800 rounded-xl p-4">${html}</pre>`;
+    }
+
+    async function copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        playSfx('copy');
+        showToast('Copied to clipboard');
+      } catch {
+        showToast('Clipboard unavailable', 'error');
+      }
+    }
+
+    async function copyCurrentView() {
+      const data = state.activeTranscript;
+      if (!data) return;
+      const fmt = state.viewFormat === 'formatted' ? 'md' : state.viewFormat;
+      const text = data.formats?.[fmt] || '';
+      await copyText(text);
+      const lbl = document.getElementById('copy-all-label');
+      lbl.textContent = 'Copied!';
+      setTimeout(() => { lbl.textContent = 'Copy'; }, 1400);
+    }
+
+    // ---------- Helpers ----------
+    function escapeHtml(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+    function escapeAttr(s) {
+      return escapeHtml(s).replace(/'/g, '&#39;');
+    }
+
+    // ---------- Keyboard Shortcuts ----------
+    window.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setInputType('url');
+        document.getElementById('source-input').focus();
+      } else if (
+        e.key === '/' &&
+        document.activeElement.tagName !== 'INPUT' &&
+        document.activeElement.tagName !== 'TEXTAREA'
+      ) {
+        e.preventDefault();
+        document.getElementById('transcript-search').focus();
+      }
+    });
+
+    window.addEventListener('resize', syncAllSegments);
+
+    // ---------- Boot ----------
+    async function boot() {
+      initTheme();
+      initDropzone();
+      setModel('base');
+      requestAnimationFrame(syncAllSegments);
+      await refreshLibrary(false);
+      if (state.library.length > 0) {
+        await openTranscript(state.library[0].slug);
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>
