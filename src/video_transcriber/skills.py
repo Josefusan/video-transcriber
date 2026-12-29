@@ -4,6 +4,7 @@ import io
 import json
 import math
 import re
+import shutil
 import zipfile
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -147,6 +148,7 @@ class TopicSkill:
     tools: list[str] = field(default_factory=list)
     metrics: list[str] = field(default_factory=list)
     excerpts: list[dict[str, Any]] = field(default_factory=list)
+    filename: str = "SKILL.md"
     markdown: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -685,8 +687,9 @@ def _render_index_markdown(bundle: SkillBundle) -> str:
 
     for idx, sk in enumerate(bundle.skills, start=1):
         kw_str = ", ".join(sk.keywords[:4])
+        fname = sk.filename or "SKILL.md"
         lines.append(
-            f"| {idx} | [{sk.title}]({sk.slug}/SKILL.md) (`{sk.slug}`) | "
+            f"| {idx} | [{sk.title}]({sk.slug}/{fname}) (`{sk.slug}/{fname}`) | "
             f"`{sk.start_formatted}`–`{sk.end_formatted}` | {sk.word_count} | {kw_str} |"
         )
     lines.append("")
@@ -872,10 +875,131 @@ def load_transcript_result(path: Path) -> TranscriptResult:
     )
 
 
+def sanitize_skill_filename(raw: str) -> str:
+    """Normalize a user-supplied skill markdown filename safely (always ending in .md)."""
+    cleaned = Path(raw.strip()).name
+    if cleaned.lower().endswith(".md"):
+        stem = cleaned[:-3]
+    else:
+        stem = cleaned
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-._")
+    if not stem:
+        return "SKILL.md"
+    if stem.upper() == "SKILL":
+        return "SKILL.md"
+    return f"{stem[:80]}.md"
+
+
+def load_skill_bundle(skills_dir: Path) -> SkillBundle | None:
+    """Load a persisted SkillBundle from skills_dir/skills.json if present."""
+    manifest_path = skills_dir / "skills.json"
+    if not manifest_path.exists():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        skills: list[TopicSkill] = []
+        for raw_sk in data.get("skills") or []:
+            skills.append(
+                TopicSkill(
+                    slug=str(raw_sk.get("slug") or "skill"),
+                    title=str(raw_sk.get("title") or "Untitled Skill"),
+                    description=str(raw_sk.get("description") or ""),
+                    start_seconds=float(raw_sk.get("start_seconds") or 0.0),
+                    end_seconds=float(raw_sk.get("end_seconds") or 0.0),
+                    start_formatted=str(raw_sk.get("start_formatted") or "00:00"),
+                    end_formatted=str(raw_sk.get("end_formatted") or "00:00"),
+                    word_count=int(raw_sk.get("word_count") or 0),
+                    keywords=list(raw_sk.get("keywords") or []),
+                    when_to_use=list(raw_sk.get("when_to_use") or []),
+                    steps=list(raw_sk.get("steps") or []),
+                    rules=list(raw_sk.get("rules") or []),
+                    tools=list(raw_sk.get("tools") or []),
+                    metrics=list(raw_sk.get("metrics") or []),
+                    excerpts=list(raw_sk.get("excerpts") or []),
+                    filename=sanitize_skill_filename(str(raw_sk.get("filename") or "SKILL.md")),
+                    markdown=str(raw_sk.get("markdown") or ""),
+                )
+            )
+        bundle = SkillBundle(
+            source_title=str(data.get("source_title") or ""),
+            source_url=data.get("source_url"),
+            channel=data.get("channel"),
+            duration_formatted=data.get("duration_formatted"),
+            skill_count=len(skills),
+            skills=skills,
+            index_markdown=str(data.get("index_markdown") or ""),
+        )
+        if not bundle.index_markdown:
+            bundle.index_markdown = _render_index_markdown(bundle)
+        return bundle
+    except Exception:
+        return None
+
+
+def rename_skill_in_bundle(
+    bundle: SkillBundle,
+    index: int,
+    *,
+    title: str | None = None,
+    slug: str | None = None,
+    filename: str | None = None,
+) -> TopicSkill:
+    """Rename a skill's title, folder slug, and/or .md filename inside a SkillBundle."""
+    if index < 0 or index >= len(bundle.skills):
+        raise IndexError(f"Skill index out of range: {index}")
+
+    sk = bundle.skills[index]
+    other_slugs = {s.slug for i, s in enumerate(bundle.skills) if i != index}
+
+    if title is not None:
+        cleaned_title = re.sub(r"[\r\n]+", " ", title).strip()
+        if cleaned_title:
+            sk.title = cleaned_title[:160]
+
+    if filename is not None:
+        sk.filename = sanitize_skill_filename(filename)
+
+    if slug is not None:
+        base_slug = slugify(slug, max_len=64) or sk.slug
+        new_slug = base_slug
+        suffix = 2
+        while new_slug in other_slugs:
+            new_slug = f"{base_slug}-{suffix}"
+            suffix += 1
+        sk.slug = new_slug
+    elif filename is not None and sk.filename != "SKILL.md":
+        # Keep folder slug aligned cleanly when user renames only the .md file
+        stem_slug = slugify(Path(sk.filename).stem, max_len=64)
+        if stem_slug and stem_slug not in other_slugs:
+            sk.slug = stem_slug
+
+    # Update frontmatter name + primary heading inside skill.markdown
+    if sk.markdown:
+        md = re.sub(r"(?m)^name:\s*.*$", f"name: {sk.slug}", sk.markdown, count=1)
+        md = re.sub(r"(?m)^#\s+.*$", f"# {sk.title}", md, count=1)
+        sk.markdown = md
+    else:
+        sk.markdown = _render_skill_markdown(
+            sk,
+            source_title=bundle.source_title,
+            source_url=bundle.source_url,
+            channel=bundle.channel,
+        )
+
+    bundle.index_markdown = _render_index_markdown(bundle)
+    return sk
+
+
 def write_skill_bundle(bundle: SkillBundle, out_dir: Path) -> dict[str, Path]:
-    """Write INDEX.md, skills.json, and <skill-slug>/SKILL.md files to out_dir."""
+    """Write INDEX.md, skills.json, and <skill-slug>/<filename> files to out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}
+
+    # Remove stale skill subdirectories when slugs change
+    active_slugs = {sk.slug for sk in bundle.skills}
+    for existing in list(out_dir.iterdir()):
+        if existing.is_dir() and existing.name not in active_slugs:
+            shutil.rmtree(existing, ignore_errors=True)
 
     index_path = out_dir / "INDEX.md"
     index_path.write_text(bundle.index_markdown, encoding="utf-8")
@@ -889,20 +1013,26 @@ def write_skill_bundle(bundle: SkillBundle, out_dir: Path) -> dict[str, Path]:
     written["skills.json"] = manifest_path
 
     for sk in bundle.skills:
+        fname = sanitize_skill_filename(sk.filename or "SKILL.md")
+        sk.filename = fname
         sk_dir = out_dir / sk.slug
         sk_dir.mkdir(parents=True, exist_ok=True)
-        sk_path = sk_dir / "SKILL.md"
+        for old_md in sk_dir.glob("*.md"):
+            if old_md.name != fname:
+                old_md.unlink(missing_ok=True)
+        sk_path = sk_dir / fname
         sk_path.write_text(sk.markdown, encoding="utf-8")
-        written[f"{sk.slug}/SKILL.md"] = sk_path
+        written[f"{sk.slug}/{fname}"] = sk_path
 
     return written
 
 
 def build_skill_bundle_zip(bundle: SkillBundle) -> bytes:
-    """Build an in-memory .zip archive containing INDEX.md and <slug>/SKILL.md files."""
+    """Build an in-memory .zip archive containing INDEX.md and <slug>/<filename> files."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("INDEX.md", bundle.index_markdown)
         for sk in bundle.skills:
-            zf.writestr(f"{sk.slug}/SKILL.md", sk.markdown)
+            fname = sanitize_skill_filename(sk.filename or "SKILL.md")
+            zf.writestr(f"{sk.slug}/{fname}", sk.markdown)
     return buf.getvalue()

@@ -40,7 +40,10 @@ from .ocr import IMAGE_EXTENSIONS, detect_ocr_engine, extract_text_from_images
 from .skills import (
     build_skill_bundle_zip,
     extract_skills,
+    load_skill_bundle,
     load_transcript_result,
+    rename_skill_in_bundle,
+    sanitize_skill_filename,
     write_skill_bundle,
 )
 from .sources import get_video_metadata, is_image_source, slugify
@@ -769,6 +772,76 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
+    async def rename_transcript_skill(request: Request) -> JSONResponse:
+        slug = request.path_params["slug"]
+        try:
+            idx = int(request.path_params["idx"])
+        except ValueError:
+            return JSONResponse({"error": "Invalid skill index"}, status_code=400)
+
+        target = _safe_transcript_dir(base_dir, slug)
+        if target is None or not target.is_dir():
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object expected"}, status_code=400)
+
+        bundle = load_skill_bundle(target / "skills")
+        if bundle is None:
+            res = load_transcript_result(target)
+            bundle = await asyncio.to_thread(extract_skills, res, max_skills=0)
+
+        try:
+            rename_skill_in_bundle(
+                bundle,
+                idx,
+                title=body.get("title") if isinstance(body.get("title"), str) else None,
+                slug=body.get("slug") if isinstance(body.get("slug"), str) else None,
+                filename=body.get("filename") if isinstance(body.get("filename"), str) else None,
+            )
+            write_skill_bundle(bundle, target / "skills")
+            return JSONResponse(bundle.to_dict())
+        except IndexError:
+            return JSONResponse({"error": "Skill not found"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def download_single_skill(request: Request) -> Response:
+        slug = request.path_params["slug"]
+        try:
+            idx = int(request.path_params["idx"])
+        except ValueError:
+            return JSONResponse({"error": "Invalid skill index"}, status_code=400)
+
+        target = _safe_transcript_dir(base_dir, slug)
+        if target is None or not target.is_dir():
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+
+        bundle = load_skill_bundle(target / "skills")
+        if bundle is None:
+            res = load_transcript_result(target)
+            bundle = await asyncio.to_thread(extract_skills, res, max_skills=0)
+            write_skill_bundle(bundle, target / "skills")
+
+        if idx < 0 or idx >= len(bundle.skills):
+            return JSONResponse({"error": "Skill not found"}, status_code=404)
+
+        sk = bundle.skills[idx]
+        fname = sanitize_skill_filename(sk.filename or "SKILL.md")
+        download_name = fname if fname != "SKILL.md" else f"{sk.slug}.md"
+        return Response(
+            content=sk.markdown.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{download_name}"',
+            },
+        )
+
     async def download_transcript_skills(request: Request) -> Response:
         slug = request.path_params["slug"]
         target = _safe_transcript_dir(base_dir, slug)
@@ -776,13 +849,11 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             return JSONResponse({"error": "Transcript not found"}, status_code=404)
 
         try:
-            res = load_transcript_result(target)
-            manifest_path = target / "skills" / "skills.json"
-            max_skills = 8
-            if manifest_path.exists():
-                existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-                max_skills = max(1, int(existing.get("skill_count") or 8))
-            bundle = await asyncio.to_thread(extract_skills, res, max_skills=max_skills)
+            bundle = load_skill_bundle(target / "skills")
+            if bundle is None:
+                res = load_transcript_result(target)
+                bundle = await asyncio.to_thread(extract_skills, res, max_skills=0)
+                write_skill_bundle(bundle, target / "skills")
             archive = build_skill_bundle_zip(bundle)
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
@@ -1234,6 +1305,8 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         Route("/api/transcripts/{slug}/skills", get_transcript_skills, methods=["GET"]),
         Route("/api/transcripts/{slug}/skills", generate_transcript_skills, methods=["POST"]),
         Route("/api/transcripts/{slug}/skills/download", download_transcript_skills, methods=["GET"]),
+        Route("/api/transcripts/{slug}/skills/{idx:int}", rename_transcript_skill, methods=["PATCH"]),
+        Route("/api/transcripts/{slug}/skills/{idx:int}/download", download_single_skill, methods=["GET"]),
         Route("/api/inspect", inspect_source, methods=["POST"]),
         Route("/api/jobs", create_job, methods=["POST"]),
         Route("/api/jobs/{job_id}", get_job, methods=["GET"]),

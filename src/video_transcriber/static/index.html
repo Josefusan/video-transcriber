@@ -2861,9 +2861,15 @@
       renderSkillsPanel();
     }
 
+    function toggleSkillBatchRename() {
+      playSfx('tick');
+      state.skillBatchRename = !state.skillBatchRename;
+      renderSkillsPanel();
+    }
+
     function copyActiveSkill() {
       const sk = state.skillsBundle?.skills?.[state.activeSkillIdx || 0];
-      if (sk) copyToClipboard(sk.markdown, `Copied ${sk.slug}/SKILL.md`);
+      if (sk) copyToClipboard(sk.markdown, `Copied ${sk.slug}/${sk.filename || 'SKILL.md'}`);
     }
 
     function seekToSkillStart(sec) {
@@ -2871,6 +2877,84 @@
       playSfx('tick');
       audioEl.currentTime = Number(sec) || 0;
       audioEl.play().catch(() => {});
+    }
+
+    function getSkillDownloadFilename(sk) {
+      const fname = (sk && sk.filename) ? sk.filename : 'SKILL.md';
+      return fname !== 'SKILL.md' ? fname : `${sk.slug}.md`;
+    }
+
+    async function saveSingleSkillRename(idx) {
+      const data = state.activeTranscript;
+      if (!data) return;
+      const titleEl = document.getElementById('skill-rename-title');
+      const fileEl = document.getElementById('skill-rename-file');
+      const title = titleEl ? titleEl.value.trim() : '';
+      const filename = fileEl ? fileEl.value.trim() : '';
+      if (!title && !filename) return;
+
+      try {
+        const res = await fetch(`/api/transcripts/${encodeURIComponent(data.slug)}/skills/${idx}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(title ? { title } : {}),
+            ...(filename ? { filename } : {}),
+          }),
+        });
+        const bundle = await res.json();
+        if (!res.ok) throw new Error(bundle.error || 'Rename failed');
+        bundle._slug = data.slug;
+        state.skillsBundle = bundle;
+        playSfx('copy');
+        showToast(`Saved as ${bundle.skills[idx]?.filename || 'SKILL.md'}`);
+        renderSkillsPanel();
+      } catch (err) {
+        playSfx('error');
+        showToast(err.message);
+      }
+    }
+
+    async function saveAllSkillRenames() {
+      const data = state.activeTranscript;
+      const skills = state.skillsBundle?.skills || [];
+      if (!data || !skills.length) return;
+
+      let latestBundle = state.skillsBundle;
+      let changed = 0;
+      try {
+        for (let idx = 0; idx < skills.length; idx++) {
+          const titleEl = document.getElementById(`batch-title-${idx}`);
+          const fileEl = document.getElementById(`batch-file-${idx}`);
+          if (!titleEl && !fileEl) continue;
+          const title = titleEl ? titleEl.value.trim() : '';
+          const filename = fileEl ? fileEl.value.trim() : '';
+          const cur = skills[idx];
+          const curFname = cur.filename || 'SKILL.md';
+          if (title === cur.title && filename === curFname) continue;
+
+          const res = await fetch(`/api/transcripts/${encodeURIComponent(data.slug)}/skills/${idx}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...(title ? { title } : {}),
+              ...(filename ? { filename } : {}),
+            }),
+          });
+          const bundle = await res.json();
+          if (!res.ok) throw new Error(bundle.error || `Failed to rename skill #${idx + 1}`);
+          latestBundle = bundle;
+          changed += 1;
+        }
+        latestBundle._slug = data.slug;
+        state.skillsBundle = latestBundle;
+        playSfx('copy');
+        showToast(changed ? `Saved ${changed} renamed skill file${changed === 1 ? '' : 's'}` : 'All names up to date');
+        renderSkillsPanel();
+      } catch (err) {
+        playSfx('error');
+        showToast(err.message);
+      }
     }
 
     function renderSkillsPanel() {
@@ -2883,10 +2967,12 @@
       const curIdx = Math.min(state.activeSkillIdx || 0, Math.max(0, skills.length - 1));
       const active = skills[curIdx];
       const maxCount = state.skillMaxCount !== undefined ? state.skillMaxCount : 0;
+      const galleryUrls = state.activeGalleryUrls || [];
 
       const pillsHtml = skills
         .map((sk, idx) => {
           const isSel = idx === curIdx;
+          const dlName = getSkillDownloadFilename(sk);
           const style = isSel
             ? 'background: var(--ink); color: var(--paper); border-color: var(--ink);'
             : 'background: transparent; color: var(--ink); border-color: var(--line);';
@@ -2898,16 +2984,106 @@
               class="b-press px-3 py-1.5 rounded-lg border text-left cursor-pointer transition-colors"
             >
               <div class="text-xs font-medium leading-tight">${String(idx + 1).padStart(2, '0')} · ${escapeHtml(sk.title)}</div>
-              <div class="tabular font-mono text-[10px] mt-0.5 opacity-70">${escapeHtml(sk.start_formatted)}–${escapeHtml(sk.end_formatted)} · ${sk.word_count}w</div>
+              <div class="tabular font-mono text-[10px] mt-0.5 opacity-70">${escapeHtml(dlName)} · ${sk.word_count}w</div>
             </button>
           `;
         })
         .join('');
 
+      let batchHtml = '';
+      if (state.skillBatchRename && skills.length) {
+        const rows = skills
+          .map((sk, idx) => {
+            const thumbUrl = galleryUrls[idx] || (galleryUrls.length === 1 ? galleryUrls[0] : '');
+            const dlName = getSkillDownloadFilename(sk);
+            return `
+              <div class="flex flex-wrap sm:flex-nowrap items-center gap-2.5 py-2 border-b border-[var(--line)] last:border-b-0">
+                <span class="tabular font-mono text-[11px] text-[var(--quiet)] w-6 shrink-0">${String(idx + 1).padStart(2, '0')}</span>
+                ${thumbUrl ? `<img src="${escapeAttr(thumbUrl)}" alt="" class="w-8 h-8 rounded-md object-cover border border-[var(--line)] shrink-0" />` : ''}
+                <input
+                  id="batch-title-${idx}"
+                  type="text"
+                  value="${escapeAttr(sk.title)}"
+                  placeholder="Skill title"
+                  onkeydown="if(event.key==='Enter'){event.preventDefault();saveAllSkillRenames();}"
+                  class="flex-1 min-w-[140px] h-7 px-2 rounded-lg text-xs bg-[var(--paper)] border border-[var(--line)] text-[var(--ink)] focus:outline-none focus:border-[var(--ink)] select-text"
+                />
+                <input
+                  id="batch-file-${idx}"
+                  type="text"
+                  value="${escapeAttr(sk.filename || 'SKILL.md')}"
+                  placeholder="filename.md"
+                  onkeydown="if(event.key==='Enter'){event.preventDefault();saveAllSkillRenames();}"
+                  class="w-40 sm:w-48 h-7 px-2 rounded-lg text-[11px] font-mono bg-[var(--paper)] border border-[var(--line)] text-[var(--ink)] focus:outline-none focus:border-[var(--ink)] select-text"
+                />
+                <a
+                  href="/api/transcripts/${encodeURIComponent(data.slug)}/skills/${idx}/download"
+                  onclick="playSfx('tick')"
+                  class="b-press h-7 px-2.5 rounded-lg border border-[var(--line)] hover:bg-[var(--fill)] text-[11px] font-mono text-[var(--ink)] inline-flex items-center shrink-0"
+                  title="Download ${escapeAttr(dlName)}"
+                >↓ .md</a>
+              </div>
+            `;
+          })
+          .join('');
+        batchHtml = `
+          <div class="rounded-xl border border-[var(--line)] bg-[var(--fill)] p-3.5 space-y-2 pop-in">
+            <div class="flex items-center justify-between gap-2 pb-1">
+              <span class="text-xs font-medium text-[var(--ink)]">Rename Skill Markdown Files</span>
+              <button
+                type="button"
+                onclick="saveAllSkillRenames()"
+                class="b-press h-7 px-3 rounded-lg text-[11px] font-medium cursor-pointer"
+                style="background: var(--ink); color: var(--paper);"
+              >Save All Names</button>
+            </div>
+            <div>${rows}</div>
+          </div>
+        `;
+      }
+
       let detailHtml = '<div class="py-10 text-center text-xs text-[var(--quiet)]">No topic skills detected.</div>';
       if (active) {
+        const dlName = getSkillDownloadFilename(active);
+        const renameBar = `
+          <div class="flex flex-wrap items-center gap-2 p-2.5 rounded-lg bg-[var(--fill)] border border-[var(--line)]">
+            <label class="flex items-center gap-1.5 text-[11px] text-[var(--quiet)] flex-1 min-w-[160px]">
+              <span class="shrink-0">Title</span>
+              <input
+                id="skill-rename-title"
+                type="text"
+                value="${escapeAttr(active.title)}"
+                onkeydown="if(event.key==='Enter'){event.preventDefault();saveSingleSkillRename(${curIdx});}"
+                class="w-full h-7 px-2 rounded-md text-xs bg-[var(--paper)] border border-[var(--line)] text-[var(--ink)] focus:outline-none focus:border-[var(--ink)] select-text"
+              />
+            </label>
+            <label class="flex items-center gap-1.5 text-[11px] text-[var(--quiet)] flex-1 min-w-[160px]">
+              <span class="shrink-0">.md file</span>
+              <input
+                id="skill-rename-file"
+                type="text"
+                value="${escapeAttr(active.filename || 'SKILL.md')}"
+                placeholder="my-skill.md"
+                onkeydown="if(event.key==='Enter'){event.preventDefault();saveSingleSkillRename(${curIdx});}"
+                class="w-full h-7 px-2 rounded-md text-[11px] font-mono bg-[var(--paper)] border border-[var(--line)] text-[var(--ink)] focus:outline-none focus:border-[var(--ink)] select-text"
+              />
+            </label>
+            <button
+              type="button"
+              onclick="saveSingleSkillRename(${curIdx})"
+              class="b-press h-7 px-2.5 rounded-md text-[11px] font-medium cursor-pointer shrink-0"
+              style="background: var(--ink); color: var(--paper);"
+            >Save Name</button>
+          </div>
+        `;
+
         if (state.skillShowRaw) {
-          detailHtml = `<pre class="text-xs leading-relaxed font-mono whitespace-pre-wrap break-words text-[var(--ink)] border border-[var(--line)] rounded-xl p-4 bg-[var(--fill)] m-0">${escapeHtml(active.markdown || '')}</pre>`;
+          detailHtml = `
+            <div class="space-y-3">
+              ${renameBar}
+              <pre class="text-xs leading-relaxed font-mono whitespace-pre-wrap break-words text-[var(--ink)] border border-[var(--line)] rounded-xl p-4 bg-[var(--fill)] m-0">${escapeHtml(active.markdown || '')}</pre>
+            </div>
+          `;
         } else {
           const kwHtml = (active.keywords || [])
             .map((k) => `<span class="px-2 py-0.5 rounded-md font-mono text-[11px] bg-[var(--fill)] text-[var(--ink)]">${escapeHtml(k)}</span>`)
@@ -2930,13 +3106,14 @@
 
           detailHtml = `
             <div class="rounded-xl border border-[var(--line)] p-5 space-y-5 haze-in">
+              ${renameBar}
               <div class="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-[var(--line)]">
                 <div class="min-w-0 flex-1">
-                  <div class="font-mono text-[11px] text-[var(--quiet)]">${escapeHtml(active.slug)}/SKILL.md</div>
+                  <div class="font-mono text-[11px] text-[var(--quiet)]">${escapeHtml(active.slug)}/${escapeHtml(active.filename || 'SKILL.md')}</div>
                   <h3 class="text-lg font-semibold tracking-tight text-[var(--ink)] mt-0.5">${escapeHtml(active.title)}</h3>
                   <p class="text-xs text-[var(--quiet)] mt-1 leading-relaxed">${escapeHtml(active.description)}</p>
                 </div>
-                <div class="flex items-center gap-1.5 shrink-0">
+                <div class="flex flex-wrap items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     onclick="seekToSkillStart(${Number(active.start_seconds || 0)})"
@@ -2947,13 +3124,19 @@
                     type="button"
                     onclick="toggleSkillRaw()"
                     class="b-press h-7 px-2.5 rounded-lg border border-[var(--line)] hover:bg-[var(--fill)] text-[11px] font-medium text-[var(--ink)] cursor-pointer"
-                  >${state.skillShowRaw ? 'Structured' : 'Raw SKILL.md'}</button>
+                  >${state.skillShowRaw ? 'Structured' : 'Raw .md'}</button>
                   <button
                     type="button"
                     onclick="copyActiveSkill()"
-                    class="b-press h-7 px-2.5 rounded-lg text-[11px] font-medium cursor-pointer"
+                    class="b-press h-7 px-2.5 rounded-lg border border-[var(--line)] hover:bg-[var(--fill)] text-[11px] font-medium text-[var(--ink)] cursor-pointer"
+                  >Copy</button>
+                  <a
+                    href="/api/transcripts/${encodeURIComponent(data.slug)}/skills/${curIdx}/download"
+                    onclick="playSfx('tick')"
+                    class="b-press h-7 px-2.5 rounded-lg text-[11px] font-medium inline-flex items-center"
                     style="background: var(--ink); color: var(--paper);"
-                  >Copy SKILL.md</button>
+                    title="Download ${escapeAttr(dlName)}"
+                  >Download ${escapeHtml(dlName)}</a>
                 </div>
               </div>
 
@@ -2973,7 +3156,7 @@
             <div class="text-xs text-[var(--quiet)] tabular">
               <span class="font-medium text-[var(--ink)]">${skills.length} topic skill${skills.length === 1 ? '' : 's'}</span> · parsed deterministically (zero LLM)
             </div>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <label class="inline-flex items-center gap-1.5 text-[11px] text-[var(--quiet)]">
                 <span>Max</span>
                 <select
@@ -2983,6 +3166,11 @@
                   ${[[0, 'All'], [3, '3'], [5, '5'], [8, '8'], [12, '12'], [25, '25']].map(([n, lbl]) => `<option value="${n}" ${n === maxCount ? 'selected' : ''}>${lbl}</option>`).join('')}
                 </select>
               </label>
+              <button
+                type="button"
+                onclick="toggleSkillBatchRename()"
+                class="b-press h-7 px-2.5 rounded-lg border border-[var(--line)] hover:bg-[var(--fill)] text-[11px] font-medium text-[var(--ink)] cursor-pointer"
+              >${state.skillBatchRename ? 'Done Renaming' : 'Rename All'}</button>
               <button
                 type="button"
                 onclick="loadOrGenerateSkills(true, ${maxCount})"
@@ -2997,6 +3185,7 @@
             </div>
           </div>
 
+          ${batchHtml}
           <div class="flex flex-wrap gap-2">${pillsHtml}</div>
           ${detailHtml}
         </div>

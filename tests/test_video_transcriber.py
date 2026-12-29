@@ -397,6 +397,33 @@ def test_web_app_routes_and_security(tmp_path: Path) -> None:
     assert code == 200
     assert skills_zip[:2] == b"PK"
 
+    # Rename skill .md filename and verify persisted rename in single + zip download
+    code, renamed_skills = asyncio.run(
+        asgi_req(
+            "PATCH",
+            "/api/transcripts/web-ui-sample/skills/0",
+            body_bytes=json.dumps({"title": "Custom Slide Skill", "filename": "custom-slide.md"}).encode(),
+            headers=[(b"content-type", b"application/json")],
+        )
+    )
+    assert code == 200
+    renamed_data = json.loads(renamed_skills)
+    assert renamed_data["skills"][0]["title"] == "Custom Slide Skill"
+    assert renamed_data["skills"][0]["filename"] == "custom-slide.md"
+    assert "# Custom Slide Skill" in renamed_data["skills"][0]["markdown"]
+
+    code, single_md = asyncio.run(asgi_req("GET", "/api/transcripts/web-ui-sample/skills/0/download"))
+    assert code == 200
+    assert b"# Custom Slide Skill" in single_md
+
+    import io
+    import zipfile
+
+    code, renamed_zip = asyncio.run(asgi_req("GET", "/api/transcripts/web-ui-sample/skills/download"))
+    assert code == 200
+    with zipfile.ZipFile(io.BytesIO(renamed_zip)) as zf:
+        assert any(name.endswith("/custom-slide.md") for name in zf.namelist())
+
 
 def test_deterministic_topic_skill_extraction(tmp_path: Path) -> None:
     meta = VideoMetadata(
