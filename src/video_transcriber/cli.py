@@ -7,8 +7,9 @@ import tempfile
 from pathlib import Path
 
 from .formatters import write_outputs
+from .ocr import extract_text_from_images
 from .skills import extract_skills, load_transcript_result, write_skill_bundle
-from .sources import slugify
+from .sources import is_image_source, slugify
 from .transcribers import transcribe_video
 
 ALL_FORMATS = ("md", "txt", "srt", "vtt", "json")
@@ -21,7 +22,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "source",
-        help="Video URL (YouTube or any yt-dlp supported site) or local video/audio file path.",
+        nargs="+",
+        help=(
+            "Video URL, local video/audio file, or one or more image files/URLs "
+            "(unlimited images supported)."
+        ),
     )
     parser.add_argument(
         "-m",
@@ -136,20 +141,31 @@ def main(argv: list[str] | None = None) -> int:
             keep_audio_dir = staged_audio_dir
 
     try:
-        result = transcribe_video(
-            args.source,
-            mode=args.mode,
-            model_size=args.model,
-            language=args.language,
-            allow_auto_captions=not args.no_auto_captions,
-            device=args.device,
-            compute_type=args.compute_type,
-            beam_size=args.beam_size,
-            batch_size=args.batch_size,
-            initial_prompt=args.prompt,
-            keep_audio_dir=keep_audio_dir,
-            log=log,
-        )
+        sources: list[str] = list(args.source)
+        if len(sources) > 1 or all(is_image_source(s) for s in sources):
+            if not all(is_image_source(s) for s in sources):
+                parser.error("Multiple sources are only supported when all inputs are images.")
+            result = extract_text_from_images(
+                sources,
+                language=args.language,
+                keep_image_dir=keep_audio_dir,
+                log=log,
+            )
+        else:
+            result = transcribe_video(
+                sources[0],
+                mode=args.mode,
+                model_size=args.model,
+                language=args.language,
+                allow_auto_captions=not args.no_auto_captions,
+                device=args.device,
+                compute_type=args.compute_type,
+                beam_size=args.beam_size,
+                batch_size=args.batch_size,
+                initial_prompt=args.prompt,
+                keep_audio_dir=keep_audio_dir,
+                log=log,
+            )
 
         if args.output_dir:
             out_dir = args.output_dir.expanduser().resolve()

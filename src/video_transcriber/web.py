@@ -57,6 +57,7 @@ except ImportError:  # pragma: no cover - fallback if formatters lacks render_vt
 _STATIC_DIR = Path(__file__).parent / "static"
 _SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 _PROGRESS_RE = re.compile(r"Whisper progress:\s*(\d+)%")
+_OCR_PROGRESS_RE = re.compile(r"OCR\s+(\d+)/(\d+)")
 _ALL_FORMATS = ("md", "txt", "srt", "vtt", "json")
 _SUPPORTED_FORMATS = set(_ALL_FORMATS)
 _AUDIO_EXTENSIONS = (".m4a", ".mp3", ".webm", ".wav", ".ogg", ".opus", ".mp4", ".flac", ".aac")
@@ -146,11 +147,30 @@ _IMAGE_MIME_FALLBACKS = {
 
 
 def _find_image_file(folder: Path) -> Path | None:
+    gallery = folder / "images"
+    if gallery.is_dir():
+        imgs = sorted(
+            p for p in gallery.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        if imgs:
+            return imgs[0]
     for ext in sorted(IMAGE_EXTENSIONS):
         candidate = folder / f"image{ext}"
         if candidate.is_file():
             return candidate
     return None
+
+
+def _list_image_gallery(folder: Path) -> list[str]:
+    gallery = folder / "images"
+    if gallery.is_dir():
+        imgs = sorted(
+            p.name for p in gallery.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        if imgs:
+            return imgs
+    single = _find_image_file(folder)
+    return [single.name] if single is not None else []
 
 
 def _find_audio_file(folder: Path) -> Path | None:
@@ -405,6 +425,14 @@ def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] |
     json_content = json_path.read_text(encoding="utf-8") if json_path.exists() else "{}"
 
     audio_path = _find_audio_file(target)
+    gallery_names = _list_image_gallery(target)
+    gallery_dir = target / "images"
+    if gallery_dir.is_dir() and gallery_names:
+        image_urls = [f"/api/transcripts/{slug}/images/{name}" for name in gallery_names]
+    elif image_path:
+        image_urls = [f"/api/transcripts/{slug}/image"]
+    else:
+        image_urls = []
     word_count = len((txt_content or " ".join(s.get("text", "") for s in segments)).split())
     return {
         "slug": slug,
@@ -418,7 +446,9 @@ def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] |
         "has_audio": bool(audio_path),
         "audio_url": f"/api/transcripts/{slug}/audio" if audio_path else None,
         "has_image": bool(image_path),
-        "image_url": f"/api/transcripts/{slug}/image" if image_path else None,
+        "image_url": image_urls[0] if image_urls else None,
+        "image_urls": image_urls,
+        "image_count": len(image_urls),
         "source_kind": "image" if is_img else "video",
         "formats": {
             "md": md_content,
@@ -437,12 +467,17 @@ def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] |
 
 def _infer_stage_and_progress(message: str, current_progress: int) -> tuple[str | None, int]:
     lower = message.lower()
+    ocr_m = _OCR_PROGRESS_RE.search(message)
+    if ocr_m:
+        done_i, total_i = int(ocr_m.group(1)), max(1, int(ocr_m.group(2)))
+        pct = 20 + int((done_i / total_i) * 74)
+        return f"OCR {done_i}/{total_i}", max(current_progress, min(pct, 95))
     if "downloading image" in lower:
-        return "Downloading image", max(current_progress, 25)
+        return "Downloading images", max(current_progress, 15)
     if "running local ocr" in lower:
-        return "Extracting text (OCR)", max(current_progress, 55)
+        return "Extracting text (OCR)", max(current_progress, 22)
     if "compiling native macos apple vision" in lower:
-        return "Compiling Vision OCR", max(current_progress, 40)
+        return "Compiling Vision OCR", max(current_progress, 18)
     if "extracted" in lower and "text block" in lower:
         return "Formatting & saving", max(current_progress, 90)
     if "inspecting source" in lower:
@@ -625,6 +660,24 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         )
         return FileResponse(image_path, media_type=media_type)
 
+    async def stream_gallery_image(request: Request) -> Response:
+        slug = request.path_params["slug"]
+        filename = request.path_params["filename"]
+        if not filename or not _SAFE_SLUG_RE.match(filename):
+            return JSONResponse({"error": "Invalid image filename"}, status_code=400)
+        target = _safe_transcript_dir(base_dir, slug)
+        if target is None or not target.is_dir():
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+        img_path = (target / "images" / filename).resolve()
+        if (target / "images").resolve() not in img_path.parents or not img_path.is_file():
+            return JSONResponse({"error": "Image file not found"}, status_code=404)
+        guessed, _ = mimetypes.guess_type(str(img_path))
+        media_type = guessed or _IMAGE_MIME_FALLBACKS.get(
+            img_path.suffix.lower(),
+            "image/png",
+        )
+        return FileResponse(img_path, media_type=media_type)
+
     async def download_transcript(request: Request) -> Response:
         slug = request.path_params["slug"]
         fmt = request.path_params["fmt"].lower()
@@ -708,8 +761,8 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             bundle = await asyncio.to_thread(
                 extract_skills,
                 res,
-                max_skills=max(1, min(max_skills, 15)),
-                min_words_per_skill=max(30, min_words),
+                max_skills=max(0, max_skills),
+                min_words_per_skill=max(15, min_words),
             )
             write_skill_bundle(bundle, target / "skills")
             return JSONResponse(bundle.to_dict())
@@ -868,15 +921,29 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                     old_audio.unlink(missing_ok=True)
                 shutil.move(str(staged_audio), str(out_dir / staged_audio.name))
 
+            staged_gallery = audio_staging_dir / "images"
+            if staged_gallery.is_dir():
+                dest_gallery = out_dir / "images"
+                if dest_gallery.exists():
+                    shutil.rmtree(dest_gallery, ignore_errors=True)
+                shutil.move(str(staged_gallery), str(dest_gallery))
+
             staged_image = _find_image_file(audio_staging_dir)
             if staged_image is not None:
                 old_img = _find_image_file(out_dir)
-                if old_img is not None and old_img.name != staged_image.name:
+                if old_img is not None and old_img.parent == out_dir and old_img.name != staged_image.name:
                     old_img.unlink(missing_ok=True)
                 shutil.move(str(staged_image), str(out_dir / staged_image.name))
 
             saved_audio = _find_audio_file(out_dir)
             saved_image = _find_image_file(out_dir)
+            gallery_names = _list_image_gallery(out_dir)
+            if (out_dir / "images").is_dir() and gallery_names:
+                saved_image_urls = [f"/api/transcripts/{folder_name}/images/{name}" for name in gallery_names]
+            elif saved_image:
+                saved_image_urls = [f"/api/transcripts/{folder_name}/image"]
+            else:
+                saved_image_urls = []
 
             job.slug = folder_name
             job.status = "completed"
@@ -908,7 +975,9 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                         "has_audio": bool(saved_audio),
                         "audio_url": f"/api/transcripts/{folder_name}/audio" if saved_audio else None,
                         "has_image": bool(saved_image),
-                        "image_url": f"/api/transcripts/{folder_name}/image" if saved_image else None,
+                        "image_url": saved_image_urls[0] if saved_image_urls else None,
+                        "image_urls": saved_image_urls,
+                        "image_count": len(saved_image_urls),
                         "source_kind": "image" if is_img or saved_image else "video",
                         "formats": {
                             "md": render_markdown(result),
@@ -947,13 +1016,14 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         image_sources: list[str] | None = None
 
         if "multipart/form-data" in content_type:
-            form = await request.form()
+            form = await request.form(max_files=100_000, max_fields=100_000)
             uploads = [u for u in form.getlist("files") if hasattr(u, "read")]
             if not uploads:
                 uploads = [u for u in form.getlist("file") if hasattr(u, "read")]
             if not uploads:
                 return JSONResponse({"error": "No media or image file uploaded."}, status_code=400)
 
+            custom_title = str(form.get("title") or "").strip() or None
             cleanup_dir = Path(tempfile.mkdtemp(prefix="vt-upload-"))
             saved_paths: list[Path] = []
             for idx, upload in enumerate(uploads):
@@ -980,21 +1050,27 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                 image_sources = [str(p) for p in saved_paths]
                 source = image_sources[0]
                 source_label = (
-                    saved_paths[0].name
-                    if len(saved_paths) == 1
-                    else f"{saved_paths[0].name} (+{len(saved_paths) - 1} images)"
+                    custom_title
+                    or (
+                        saved_paths[0].name
+                        if len(saved_paths) == 1
+                        else f"{saved_paths[0].name} (+{len(saved_paths) - 1} images)"
+                    )
                 )
                 override_title = (
-                    saved_paths[0].stem
-                    if len(saved_paths) == 1
-                    else f"{saved_paths[0].stem} (+{len(saved_paths) - 1} more)"
+                    custom_title
+                    or (
+                        saved_paths[0].stem
+                        if len(saved_paths) == 1
+                        else f"{saved_paths[0].stem} (+{len(saved_paths) - 1} more)"
+                    )
                 )
                 mode = "auto"
                 model_size = "ocr"
             else:
                 source = str(saved_paths[0])
-                source_label = saved_paths[0].name
-                override_title = saved_paths[0].stem
+                source_label = custom_title or saved_paths[0].name
+                override_title = custom_title or saved_paths[0].stem
                 mode = str(form.get("mode") or "whisper")
                 if mode == "captions":
                     mode = "whisper"
@@ -1007,15 +1083,35 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             initial_prompt = str(form.get("initial_prompt") or "").strip() or None
         else:
             body = await request.json()
-            source = str(body.get("source") or "").strip()
-            if not source:
-                return JSONResponse(
-                    {"error": "Please enter a video URL, image URL, or local file path."},
-                    status_code=400,
-                )
-            source_label = source
-            if is_image_source(source):
-                image_sources = [source]
+            raw_sources = body.get("sources")
+            custom_title = str(body.get("title") or "").strip() or None
+            if isinstance(raw_sources, list) and raw_sources:
+                cleaned_sources = [str(s).strip() for s in raw_sources if str(s).strip()]
+                if not cleaned_sources:
+                    return JSONResponse({"error": "Sources list is empty."}, status_code=400)
+                image_sources = cleaned_sources
+                source = cleaned_sources[0]
+                source_label = custom_title or f"{len(cleaned_sources)} images"
+                override_title = custom_title
+            else:
+                source = str(body.get("source") or "").strip()
+                if not source:
+                    return JSONResponse(
+                        {"error": "Please enter a video URL, image URL(s), or local file path."},
+                        status_code=400,
+                    )
+                # Support multiple space/comma/newline-separated image URLs in the single URL bar
+                multi_parts = [p.strip() for p in re.split(r"[\s,]+", source) if p.strip()]
+                if len(multi_parts) > 1 and all(is_image_source(p) for p in multi_parts):
+                    image_sources = multi_parts
+                    source = multi_parts[0]
+                    source_label = custom_title or f"{len(multi_parts)} images"
+                    override_title = custom_title
+                else:
+                    source_label = custom_title or source
+                    override_title = custom_title
+                    if is_image_source(source):
+                        image_sources = [source]
             mode = str(body.get("mode") or "auto")
             model_size = "ocr" if image_sources else str(body.get("model") or "turbo")
             language = str(body.get("language") or "").strip() or None
@@ -1133,6 +1229,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         Route("/api/transcripts/{slug}", delete_transcript, methods=["DELETE"]),
         Route("/api/transcripts/{slug}/audio", stream_audio, methods=["GET"]),
         Route("/api/transcripts/{slug}/image", stream_image, methods=["GET"]),
+        Route("/api/transcripts/{slug}/images/{filename}", stream_gallery_image, methods=["GET"]),
         Route("/api/transcripts/{slug}/download/{fmt}", download_transcript, methods=["GET"]),
         Route("/api/transcripts/{slug}/skills", get_transcript_skills, methods=["GET"]),
         Route("/api/transcripts/{slug}/skills", generate_transcript_skills, methods=["POST"]),

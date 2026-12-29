@@ -648,6 +648,42 @@
         </div>
         <button type="button" onclick="clearInspect()" class="text-[var(--quiet)] hover:text-[var(--ink)] cursor-pointer px-1">✕</button>
       </div>
+
+      <!-- Unlimited Multi-Image Staging Tray -->
+      <div id="image-tray" class="hidden max-w-[780px] mx-auto mt-2 rounded-xl border border-[var(--line)] bg-[var(--fill)] overflow-hidden pop-in">
+        <div class="px-3 py-2 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex items-center gap-2 min-w-0">
+            <span id="image-tray-count" class="tabular font-mono text-[11px] font-medium text-[var(--ink)]">0 images queued</span>
+            <span class="text-[10px] text-[var(--quiet)] hidden sm:inline">· no limit — paste ⌘V, drop, or add more</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <input
+              id="image-batch-title"
+              type="text"
+              placeholder="Optional batch title…"
+              class="h-7 w-36 sm:w-44 px-2 rounded-lg text-[11px] bg-[var(--paper)] border border-[var(--line)] text-[var(--ink)] placeholder:text-[var(--quiet)] focus:outline-none focus:border-[var(--ink)] select-text"
+            />
+            <button
+              type="button"
+              onclick="triggerFilePicker()"
+              class="b-press h-7 px-2.5 rounded-lg border border-[var(--line)] bg-[var(--paper)] hover:bg-[var(--fill)] text-[11px] font-medium text-[var(--ink)] cursor-pointer"
+            >+ Add</button>
+            <button
+              type="button"
+              onclick="clearQueuedImages()"
+              class="b-press h-7 px-2 rounded-lg text-[11px] text-[var(--quiet)] hover:text-[var(--ink)] hover:bg-[var(--paper)] cursor-pointer"
+            >Clear</button>
+            <button
+              id="btn-extract-images"
+              type="button"
+              onclick="submitQueuedImages()"
+              class="b-press h-7 px-3 rounded-lg text-[11px] font-medium cursor-pointer"
+              style="background: var(--ink); color: var(--paper);"
+            >Extract All</button>
+          </div>
+        </div>
+        <div id="image-tray-thumbs" class="px-3 py-2.5 flex items-center gap-2 overflow-x-auto"></div>
+      </div>
     </div>
 
     <!-- Collapsible Engine Console Drawer -->
@@ -847,14 +883,17 @@
             </div>
           </header>
 
-          <!-- Optional Source Image Preview (for OCR items) -->
+          <!-- Optional Source Image Gallery Preview (for OCR items) -->
           <div id="source-image-wrap" class="hidden mb-7 rounded-xl border border-[var(--line)] overflow-hidden bg-[var(--fill)]">
             <div class="px-3.5 py-2 border-b border-[var(--line)] flex items-center justify-between text-[11px] font-mono text-[var(--quiet)]">
-              <span>Source Image</span>
+              <span id="source-image-label">Source Image</span>
               <button id="btn-toggle-img" type="button" onclick="toggleSourceImagePreview()" class="hover:text-[var(--ink)] cursor-pointer">Collapse</button>
             </div>
-            <div id="source-image-inner" class="p-3 flex justify-center bg-[var(--paper)]">
-              <img id="source-image-el" src="" alt="Source image" class="max-h-[340px] max-w-full rounded-lg object-contain border border-[var(--line)]" />
+            <div id="source-image-inner" class="p-3 space-y-2.5 bg-[var(--paper)]">
+              <div class="flex justify-center">
+                <img id="source-image-el" src="" alt="Source image" class="max-h-[340px] max-w-full rounded-lg object-contain border border-[var(--line)]" />
+              </div>
+              <div id="source-image-strip" class="hidden flex items-center gap-2 overflow-x-auto pt-1 pb-0.5"></div>
             </div>
           </div>
 
@@ -998,6 +1037,7 @@
       activeJobProgress: 0,
       activeJobTelemetry: '',
       eventSource: null,
+      queuedImages: [], // [{ file, url, name }] — unlimited multi-image staging queue
 
       // Audio Playback
       hasAudio: false,
@@ -1618,9 +1658,93 @@
       inp.click();
     }
 
+    const IMAGE_FILE_RE = /\.(png|jpe?g|webp|heic|heif|tif|tiff|bmp|gif)$/i;
+    function isImageFileObj(file) {
+      return Boolean(file && ((file.type && file.type.startsWith('image/')) || IMAGE_FILE_RE.test(file.name || '')));
+    }
+
+    function handleIncomingFiles(files) {
+      if (!files || !files.length) return;
+      const images = files.filter(isImageFileObj);
+      if (images.length === files.length) {
+        enqueueImages(images);
+      } else {
+        uploadAndTranscribeFiles(files);
+      }
+    }
+
+    function enqueueImages(files) {
+      playSfx('tick');
+      for (const f of files) {
+        const url = URL.createObjectURL(f);
+        state.queuedImages.push({ file: f, url, name: f.name || 'image.png' });
+      }
+      renderImageTray();
+      showToast(`Queued ${files.length} image${files.length > 1 ? 's' : ''} (${state.queuedImages.length} total)`);
+    }
+
+    function removeQueuedImage(idx) {
+      playSfx('tick');
+      const [removed] = state.queuedImages.splice(idx, 1);
+      if (removed && removed.url) URL.revokeObjectURL(removed.url);
+      renderImageTray();
+    }
+
+    function clearQueuedImages() {
+      playSfx('tick');
+      for (const item of state.queuedImages) {
+        if (item.url) URL.revokeObjectURL(item.url);
+      }
+      state.queuedImages = [];
+      const titleEl = document.getElementById('image-batch-title');
+      if (titleEl) titleEl.value = '';
+      renderImageTray();
+    }
+
+    function renderImageTray() {
+      const tray = document.getElementById('image-tray');
+      const countEl = document.getElementById('image-tray-count');
+      const thumbsEl = document.getElementById('image-tray-thumbs');
+      const btn = document.getElementById('btn-extract-images');
+      const n = state.queuedImages.length;
+
+      tray.classList.toggle('hidden', n === 0);
+      if (n === 0) {
+        thumbsEl.innerHTML = '';
+        return;
+      }
+
+      countEl.textContent = `${n} image${n === 1 ? '' : 's'} queued`;
+      btn.textContent = `Extract All (${n})`;
+      thumbsEl.innerHTML = state.queuedImages
+        .map(
+          (item, idx) => `
+            <div class="group relative shrink-0 w-16 h-16 rounded-lg border border-[var(--line)] bg-[var(--paper)] overflow-hidden" title="${escapeAttr(item.name)}">
+              <img src="${escapeAttr(item.url)}" alt="${escapeAttr(item.name)}" class="w-full h-full object-cover" />
+              <span class="tabular absolute left-1 bottom-1 px-1 rounded text-[9px] font-mono bg-[var(--paper)]/90 text-[var(--ink)] border border-[var(--line)]">${idx + 1}</span>
+              <button
+                type="button"
+                onclick="removeQueuedImage(${idx})"
+                class="opacity-0 group-hover:opacity-100 absolute top-0.5 right-0.5 w-4 h-4 rounded-full flex items-center justify-center text-[10px] bg-[var(--ink)] text-[var(--paper)] cursor-pointer transition-opacity"
+                title="Remove"
+              >×</button>
+            </div>
+          `
+        )
+        .join('');
+    }
+
+    async function submitQueuedImages() {
+      if (!state.queuedImages.length) return;
+      const files = state.queuedImages.map((x) => x.file);
+      const customTitle = (document.getElementById('image-batch-title')?.value || '').trim();
+      clearQueuedImages();
+      await uploadAndTranscribeFiles(files, customTitle);
+    }
+
     document.getElementById('file-input').addEventListener('change', (e) => {
       const files = e.target.files ? Array.from(e.target.files) : [];
-      if (files.length) uploadAndTranscribeFiles(files);
+      if (files.length) handleIncomingFiles(files);
     });
 
     window.addEventListener('paste', (e) => {
@@ -1634,11 +1758,11 @@
         const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         const named = imageFiles.map((f, idx) => {
           const ext = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-          const name = f.name && f.name !== 'image.png' ? f.name : `screenshot-${ts}${idx ? '-' + (idx + 1) : ''}.${ext}`;
+          const seq = state.queuedImages.length + idx + 1;
+          const name = f.name && f.name !== 'image.png' ? f.name : `screenshot-${ts}-${seq}.${ext}`;
           return new File([f], name, { type: f.type });
         });
-        showToast(`Pasted ${named.length} image${named.length > 1 ? 's' : ''} — extracting text…`);
-        uploadAndTranscribeFiles(named);
+        enqueueImages(named);
       }
     });
 
@@ -1684,7 +1808,7 @@
         state.dragDepth = 0;
         setDragActive(false);
         const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
-        if (files.length) uploadAndTranscribeFiles(files);
+        if (files.length) handleIncomingFiles(files);
       });
     }
 
@@ -1769,14 +1893,14 @@
       return uploadAndTranscribeFiles([file]);
     }
 
-    async function uploadAndTranscribeFiles(files) {
+    async function uploadAndTranscribeFiles(files, customTitle = '') {
       if (!files || !files.length) return;
       if (state.activeJobId) {
         showToast('A job is already running');
         return;
       }
       savePreferences();
-      const label = files.length === 1 ? files[0].name : `${files[0].name} (+${files.length - 1} files)`;
+      const label = customTitle || (files.length === 1 ? files[0].name : `${files[0].name} (+${files.length - 1} files)`);
       await beginJob(
         label,
         () => {
@@ -1784,6 +1908,7 @@
           for (const f of files) {
             fd.append('files', f);
           }
+          if (customTitle) fd.append('title', customTitle);
           fd.append('mode', state.mode === 'captions' ? 'whisper' : state.mode);
           fd.append('model', state.model);
           fd.append('language', state.language || '');
@@ -2529,18 +2654,37 @@
       state.activeSkillIdx = 0;
       state.skillShowRaw = false;
 
-      // Show or hide Source Image preview for OCR extractions
+      // Show or hide Source Image gallery preview for OCR extractions
       const imgWrap = document.getElementById('source-image-wrap');
       const imgEl = document.getElementById('source-image-el');
       const imgInner = document.getElementById('source-image-inner');
-      if (data.has_image && data.image_url) {
-        imgEl.src = data.image_url;
+      const imgLabel = document.getElementById('source-image-label');
+      const imgStrip = document.getElementById('source-image-strip');
+      const galleryUrls = Array.isArray(data.image_urls) && data.image_urls.length
+        ? data.image_urls
+        : data.has_image && data.image_url
+        ? [data.image_url]
+        : [];
+      state.activeGalleryUrls = galleryUrls;
+      state.activeGalleryIdx = 0;
+
+      if (galleryUrls.length > 0) {
+        imgEl.src = galleryUrls[0];
+        imgLabel.textContent = galleryUrls.length === 1 ? 'Source Image' : `Source Images (1 / ${galleryUrls.length})`;
         imgWrap.classList.remove('hidden');
         imgInner.classList.remove('hidden');
         document.getElementById('btn-toggle-img').textContent = 'Collapse';
+        if (galleryUrls.length > 1) {
+          imgStrip.classList.remove('hidden');
+          renderGalleryStrip();
+        } else {
+          imgStrip.classList.add('hidden');
+          imgStrip.innerHTML = '';
+        }
       } else {
         imgWrap.classList.add('hidden');
         imgEl.removeAttribute('src');
+        imgStrip.innerHTML = '';
       }
 
       // Setup Audio Deck
@@ -2674,7 +2818,7 @@
       const data = state.activeTranscript;
       if (!data) return;
       const body = document.getElementById('tr-body');
-      const count = maxSkills || state.skillMaxCount || 8;
+      const count = maxSkills !== null ? maxSkills : (state.skillMaxCount !== undefined ? state.skillMaxCount : 0);
       state.skillMaxCount = count;
 
       if (!forceRegenerate && state.skillsBundle && state.skillsBundle._slug === data.slug) {
@@ -2738,7 +2882,7 @@
       const skills = bundle.skills || [];
       const curIdx = Math.min(state.activeSkillIdx || 0, Math.max(0, skills.length - 1));
       const active = skills[curIdx];
-      const maxCount = state.skillMaxCount || 8;
+      const maxCount = state.skillMaxCount !== undefined ? state.skillMaxCount : 0;
 
       const pillsHtml = skills
         .map((sk, idx) => {
@@ -2836,7 +2980,7 @@
                   onchange="loadOrGenerateSkills(true, Number(this.value))"
                   class="tabular h-7 px-2 rounded-lg text-[11px] font-mono bg-[var(--paper)] border border-[var(--line)] text-[var(--ink)] cursor-pointer"
                 >
-                  ${[3, 5, 8, 12].map((n) => `<option value="${n}" ${n === maxCount ? 'selected' : ''}>${n}</option>`).join('')}
+                  ${[[0, 'All'], [3, '3'], [5, '5'], [8, '8'], [12, '12'], [25, '25']].map(([n, lbl]) => `<option value="${n}" ${n === maxCount ? 'selected' : ''}>${lbl}</option>`).join('')}
                 </select>
               </label>
               <button
@@ -3119,6 +3263,37 @@
 
       updateTransportDeckUI();
       updateClockDisplay(state.pendingSeekTime || 0, state.audioDuration);
+    }
+
+    function selectGalleryImage(idx) {
+      const urls = state.activeGalleryUrls || [];
+      if (!urls[idx]) return;
+      playSfx('tick');
+      state.activeGalleryIdx = idx;
+      document.getElementById('source-image-el').src = urls[idx];
+      document.getElementById('source-image-label').textContent = `Source Images (${idx + 1} / ${urls.length})`;
+      renderGalleryStrip();
+    }
+
+    function renderGalleryStrip() {
+      const strip = document.getElementById('source-image-strip');
+      const urls = state.activeGalleryUrls || [];
+      strip.innerHTML = urls
+        .map(
+          (url, idx) => `
+            <button
+              type="button"
+              onclick="selectGalleryImage(${idx})"
+              class="shrink-0 w-14 h-14 rounded-lg overflow-hidden border cursor-pointer transition ${
+                idx === state.activeGalleryIdx ? 'border-[var(--ink)] ring-1 ring-[var(--ink)]' : 'border-[var(--line)] opacity-70 hover:opacity-100'
+              }"
+              title="Image ${idx + 1}"
+            >
+              <img src="${escapeAttr(url)}" alt="Image ${idx + 1}" class="w-full h-full object-cover" />
+            </button>
+          `
+        )
+        .join('');
     }
 
     function toggleSourceImagePreview() {

@@ -159,10 +159,15 @@ def test_formatters_and_write_outputs(tmp_path: Path) -> None:
 def test_cli_parser_defaults() -> None:
     parser = build_parser()
     args = parser.parse_args(["https://youtu.be/abc123"])
+    assert args.source == ["https://youtu.be/abc123"]
     assert args.mode == "auto"
     assert args.model == "base"
     assert args.formats == "md,txt,srt,vtt,json"
     assert args.prompt is None
+
+    multi_args = parser.parse_args(["a.png", "b.png", "c.png", "--skills"])
+    assert multi_args.source == ["a.png", "b.png", "c.png"]
+    assert multi_args.skills is True
 
 
 def test_vein_vtt_cjk_and_hallucination_guard() -> None:
@@ -451,7 +456,7 @@ def test_image_ocr_layout_and_image_to_skills() -> None:
         for i, b in enumerate(blocks)
     ]
     res = TranscriptResult(metadata=meta, segments=segs, method="apple-vision-ocr", language="en")
-    bundle = extract_skills(res, max_skills=4)
+    bundle = extract_skills(res, max_skills=0)
     assert bundle.skill_count == 2
     assert "Deliverability" in bundle.skills[0].title
     assert "Inference" in bundle.skills[1].title

@@ -732,10 +732,12 @@ def extract_skills(
         end_ts = raw_paras[i + 1][0] if i + 1 < len(raw_paras) else max(last_end, start_ts + 1.0)
         paragraphs.append((start_ts, end_ts, text))
 
+    # max_skills <= 0 means unlimited (auto-detect all topics/headings)
+    eff_max_skills = len(paragraphs) if max_skills <= 0 else max(1, max_skills)
     eff_min_words = min(min_words_per_skill, 20) if is_img else max(30, min_words_per_skill)
     topic_groups = _segment_paragraphs_into_topics(
         paragraphs,
-        max_skills=max(1, min(max_skills, 15)),
+        max_skills=eff_max_skills,
         min_words_per_skill=eff_min_words,
         is_image_source=is_img,
     )

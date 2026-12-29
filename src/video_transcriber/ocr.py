@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -366,64 +367,95 @@ def extract_text_from_images(
     keep_image_dir: Path | None = None,
     log: LogFn | None = None,
 ) -> TranscriptResult:
-    """Extract layout-ordered text from one or more local image files or image URLs."""
+    """Extract layout-ordered text from any number of local image files or image URLs (in parallel)."""
     if not sources:
         raise ValueError("At least one image source is required.")
 
     logger = log or (lambda msg: print(msg, file=sys.stderr))
     temp_dir = Path(tempfile.mkdtemp(prefix="vt-ocr-"))
-    all_segments: list[TranscriptSegment] = []
-    method_used = "apple-vision-ocr"
+    total = len(sources)
     first_title = title
     primary_source = sources[0]
     first_is_url = primary_source.startswith(("http://", "https://"))
 
     try:
-        cursor = 0.0
+        # Ensure Apple Vision helper is compiled once before fanning out across threads
+        _ensure_vision_binary(log=logger)
+
+        resolved_items: list[tuple[int, Path, str]] = []
+        gallery_dir: Path | None = None
+        if keep_image_dir is not None:
+            keep_image_dir.mkdir(parents=True, exist_ok=True)
+            gallery_dir = keep_image_dir / "images"
+            gallery_dir.mkdir(parents=True, exist_ok=True)
+
         for idx, src in enumerate(sources):
             is_remote = src.startswith(("http://", "https://"))
             if is_remote:
-                logger(f"Downloading image ({idx + 1}/{len(sources)}): {src}")
-                img_path, inferred_title = _download_image_url(src, temp_dir)
+                logger(f"Downloading image ({idx + 1}/{total}): {src}")
+                img_sub = temp_dir / f"dl-{idx:04d}"
+                img_sub.mkdir(parents=True, exist_ok=True)
+                img_path, inferred_title = _download_image_url(src, img_sub)
                 if not first_title:
                     first_title = inferred_title
+                display_stem = inferred_title
             else:
                 img_path = Path(src).expanduser().resolve()
                 if not img_path.exists():
                     raise FileNotFoundError(f"Image file not found: {img_path}")
                 if not first_title:
                     first_title = img_path.stem
+                display_stem = img_path.stem
 
-            if keep_image_dir is not None and idx == 0:
-                keep_image_dir.mkdir(parents=True, exist_ok=True)
+            if keep_image_dir is not None and gallery_dir is not None:
                 ext = img_path.suffix.lower() or ".png"
-                shutil.copy2(img_path, keep_image_dir / f"image{ext}")
+                safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "-", display_stem).strip("-") or f"img-{idx + 1}"
+                gallery_name = f"{idx + 1:03d}-{safe_stem[:48]}{ext}"
+                shutil.copy2(img_path, gallery_dir / gallery_name)
+                if idx == 0:
+                    shutil.copy2(img_path, keep_image_dir / f"image{ext}")
 
-            logger(f"Running local OCR on image {idx + 1}/{len(sources)}: {img_path.name}...")
+            resolved_items.append((idx, img_path, display_stem))
+
+        def _ocr_one(item: tuple[int, Path, str]) -> tuple[int, str, list[str], str]:
+            idx_i, path_i, stem_i = item
             try:
-                observations = _ocr_apple_vision(img_path, language=language, log=logger)
-                method_used = "apple-vision-ocr"
+                observations = _ocr_apple_vision(path_i, language=language)
+                method = "apple-vision-ocr"
             except Exception as exc:
-                logger(f"Apple Vision OCR unavailable ({exc}); trying Tesseract OCR...")
-                observations = _ocr_tesseract(img_path, language=language)
-                method_used = "tesseract-ocr"
+                if idx_i == 0:
+                    logger(f"Apple Vision OCR unavailable ({exc}); trying Tesseract OCR...")
+                observations = _ocr_tesseract(path_i, language=language)
+                method = "tesseract-ocr"
+            blocks_i = _reconstruct_layout_blocks(observations)
+            logger(f"OCR {idx_i + 1}/{total} ({path_i.name}): {len(blocks_i)} block(s) via {method}.")
+            return idx_i, stem_i, blocks_i, method
 
-            blocks = _reconstruct_layout_blocks(observations)
-            logger(f"Extracted {len(blocks)} text block(s) via {method_used}.")
+        max_workers = min(max(1, os.cpu_count() or 4), 4, total)
+        if total > 1:
+            logger(f"Running local OCR across {total} images ({max_workers} parallel workers)...")
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                ocr_results = list(pool.map(_ocr_one, resolved_items))
+        else:
+            ocr_results = [_ocr_one(resolved_items[0])]
 
-            if len(sources) > 1 and blocks:
+        ocr_results.sort(key=lambda r: r[0])
+
+        all_segments: list[TranscriptSegment] = []
+        method_used = ocr_results[0][3] if ocr_results else "apple-vision-ocr"
+        cursor = 0.0
+        for idx_i, stem_i, blocks_i, _method_i in ocr_results:
+            if total > 1 and blocks_i:
                 all_segments.append(
                     TranscriptSegment(
                         start=cursor,
                         end=cursor + 1.0,
-                        text=f"Image {idx + 1}: {img_path.stem}",
+                        text=f"Image {idx_i + 1}: {stem_i}",
                     )
                 )
                 cursor += 4.0
 
-            for block in blocks:
-                # Assign synthetic reading-order spacing (3s gap) so paragraph & topic
-                # splitters preserve visual block boundaries cleanly.
+            for block in blocks_i:
                 dur = max(2.0, min(12.0, len(block.split()) * 0.35))
                 all_segments.append(
                     TranscriptSegment(start=cursor, end=cursor + dur, text=block)
@@ -431,14 +463,14 @@ def extract_text_from_images(
                 cursor += dur + 3.0
 
         final_title = first_title or "Image Extraction"
-        if len(sources) > 1 and not title:
-            final_title = f"{final_title} (+{len(sources) - 1} more)"
+        if total > 1 and not title:
+            final_title = f"{final_title} (+{total - 1} more)"
 
         meta = VideoMetadata(
             source=primary_source,
             title=final_title,
             is_url=first_is_url,
-            channel=f"{len(sources)} image{'s' if len(sources) != 1 else ''}",
+            channel=f"{total} image{'s' if total != 1 else ''}",
             duration_seconds=None,
             extractor="image-ocr",
             webpage_url=primary_source if first_is_url else None,
