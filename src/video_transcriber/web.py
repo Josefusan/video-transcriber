@@ -510,9 +510,67 @@ def _infer_stage_and_progress(message: str, current_progress: int) -> tuple[str 
     return None, current_progress
 
 
+def _load_org(org_path: Path) -> dict[str, Any]:
+    """Load persisted sidebar folders, pinned slugs, and folder assignments."""
+    empty: dict[str, Any] = {"folders": [], "pinned": [], "assignments": {}}
+    if not org_path.exists():
+        return empty
+    try:
+        raw = json.loads(org_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return empty
+    except Exception:
+        return empty
+
+    folders: list[dict[str, Any]] = []
+    valid_folder_ids: set[str] = set()
+    for entry in raw.get("folders") or []:
+        if not isinstance(entry, dict):
+            continue
+        fid = str(entry.get("id") or "").strip()
+        name = re.sub(r"[\r\n]+", " ", str(entry.get("name") or "")).strip()
+        if not fid or not name or fid in valid_folder_ids:
+            continue
+        valid_folder_ids.add(fid)
+        folders.append(
+            {
+                "id": fid,
+                "name": name[:80],
+                "collapsed": bool(entry.get("collapsed", False)),
+            }
+        )
+
+    pinned: list[str] = []
+    seen_pins: set[str] = set()
+    for slug in raw.get("pinned") or []:
+        if isinstance(slug, str) and slug and slug not in seen_pins:
+            seen_pins.add(slug)
+            pinned.append(slug)
+
+    assignments: dict[str, str] = {}
+    raw_assign = raw.get("assignments")
+    if isinstance(raw_assign, dict):
+        for slug, fid in raw_assign.items():
+            if isinstance(slug, str) and slug and isinstance(fid, str) and fid in valid_folder_ids:
+                assignments[slug] = fid
+
+    return {"folders": folders, "pinned": pinned, "assignments": assignments}
+
+
+def _save_org(org_path: Path, org: dict[str, Any]) -> None:
+    """Atomically persist sidebar folders, pins, and folder assignments."""
+    org_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(org, indent=2, ensure_ascii=False) + "\n"
+    tmp_path = org_path.with_name(f"{org_path.name}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    tmp_path.replace(org_path)
+
+
 def create_app(transcripts_dir: Path | None = None) -> Starlette:
     base_dir = (transcripts_dir or (Path.cwd() / "transcripts")).expanduser().resolve()
     naming_memory_path = base_dir / ".skill-naming-memory.json"
+    org_path = base_dir / ".library-organization.json"
+    org_lock = threading.Lock()
     jobs: dict[str, JobState] = {}
     jobs_lock = threading.Lock()
 
@@ -550,13 +608,34 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         return JSONResponse({"query": q, "results": results})
 
     async def list_transcripts(_request: Request) -> JSONResponse:
-        return JSONResponse({"items": _list_saved_transcripts(base_dir)})
+        items = _list_saved_transcripts(base_dir)
+        with org_lock:
+            org = _load_org(org_path)
+        existing_slugs = {item["slug"] for item in items}
+        pinned_order = [s for s in org["pinned"] if s in existing_slugs]
+        pinned_set = set(pinned_order)
+        assignments = org["assignments"]
+        for item in items:
+            slug = item["slug"]
+            item["pinned"] = slug in pinned_set
+            item["folder_id"] = assignments.get(slug)
+        return JSONResponse(
+            {
+                "items": items,
+                "folders": org["folders"],
+                "pinned": pinned_order,
+            }
+        )
 
     async def get_transcript(request: Request) -> JSONResponse:
         slug = request.path_params["slug"]
         item = _read_saved_transcript(base_dir, slug)
         if item is None:
             return JSONResponse({"error": "Transcript not found"}, status_code=404)
+        with org_lock:
+            org = _load_org(org_path)
+        item["pinned"] = slug in org["pinned"]
+        item["folder_id"] = org["assignments"].get(slug)
         return JSONResponse(item)
 
     async def rename_transcript(request: Request) -> JSONResponse:
@@ -575,61 +654,123 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         except Exception:
             return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
 
-        if not isinstance(body, dict) or not isinstance(body.get("title"), str):
-            return JSONResponse({"error": "Title must be a non-empty string."}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Request body must be a JSON object."}, status_code=400)
 
-        new_title = re.sub(r"[\r\n]+", " ", body["title"]).strip()
-        if not new_title:
-            return JSONResponse({"error": "Title cannot be empty."}, status_code=400)
-        if len(new_title) > 200:
-            return JSONResponse({"error": "Title must be 200 characters or fewer."}, status_code=400)
+        has_title = "title" in body
+        has_pinned = "pinned" in body
+        has_folder = "folder_id" in body
 
-        old_title: str | None = None
-
-        if json_path.exists():
-            data = json.loads(json_path.read_text(encoding="utf-8"))
-            meta = data.get("metadata")
-            if not isinstance(meta, dict):
-                meta = {}
-                data["metadata"] = meta
-            if meta.get("title"):
-                old_title = str(meta["title"])
-            meta["title"] = new_title
-            json_path.write_text(
-                json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
+        if not (has_title or has_pinned or has_folder):
+            return JSONResponse(
+                {"error": "Provide at least one of: title, pinned, folder_id."},
+                status_code=400,
             )
 
-        if md_path.exists():
-            md_text = md_path.read_text(encoding="utf-8")
-            lines = md_text.splitlines(keepends=True)
-            replaced = False
-            for idx, line in enumerate(lines):
-                stripped = line.lstrip()
-                if not stripped:
-                    continue
-                if stripped.startswith("# "):
-                    if old_title is None:
-                        old_title = stripped[2:].strip()
-                    eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
-                    lines[idx] = f"# {new_title}{eol}"
-                    replaced = True
-                break
-            if replaced:
-                md_path.write_text("".join(lines), encoding="utf-8")
+        new_title: str | None = None
+        old_title: str | None = None
+
+        if has_title:
+            if not isinstance(body.get("title"), str):
+                return JSONResponse({"error": "Title must be a non-empty string."}, status_code=400)
+            new_title = re.sub(r"[\r\n]+", " ", body["title"]).strip()
+            if not new_title:
+                return JSONResponse({"error": "Title cannot be empty."}, status_code=400)
+            if len(new_title) > 200:
+                return JSONResponse(
+                    {"error": "Title must be 200 characters or fewer."},
+                    status_code=400,
+                )
+
+        if has_pinned and not isinstance(body.get("pinned"), bool):
+            return JSONResponse({"error": "pinned must be a boolean."}, status_code=400)
+
+        folder_val: str | None = None
+        if has_folder:
+            raw_fid = body.get("folder_id")
+            if raw_fid is None or raw_fid == "":
+                folder_val = None
+            elif isinstance(raw_fid, str):
+                folder_val = raw_fid.strip() or None
             else:
-                md_path.write_text(f"# {new_title}\n\n{md_text}", encoding="utf-8")
+                return JSONResponse(
+                    {"error": "folder_id must be a string or null."},
+                    status_code=400,
+                )
 
-        if old_title is None:
-            old_title = slug
+        if has_pinned or has_folder:
+            with org_lock:
+                org = _load_org(org_path)
+                if has_folder and folder_val is not None:
+                    valid_ids = {f["id"] for f in org["folders"]}
+                    if folder_val not in valid_ids:
+                        return JSONResponse({"error": "Folder not found."}, status_code=404)
+                if has_pinned:
+                    want_pin = bool(body["pinned"])
+                    org["pinned"] = [s for s in org["pinned"] if s != slug]
+                    if want_pin:
+                        org["pinned"].insert(0, slug)
+                if has_folder:
+                    if folder_val is None:
+                        org["assignments"].pop(slug, None)
+                    else:
+                        org["assignments"][slug] = folder_val
+                _save_org(org_path, org)
+                final_pinned = slug in org["pinned"]
+                final_folder_id = org["assignments"].get(slug)
+        else:
+            with org_lock:
+                org = _load_org(org_path)
+            final_pinned = slug in org["pinned"]
+            final_folder_id = org["assignments"].get(slug)
 
-        return JSONResponse(
-            {
-                "slug": slug,
-                "title": new_title,
-                "previous_title": old_title,
-            }
-        )
+        if has_title and new_title is not None:
+            if json_path.exists():
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+                meta = data.get("metadata")
+                if not isinstance(meta, dict):
+                    meta = {}
+                    data["metadata"] = meta
+                if meta.get("title"):
+                    old_title = str(meta["title"])
+                meta["title"] = new_title
+                json_path.write_text(
+                    json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+
+            if md_path.exists():
+                md_text = md_path.read_text(encoding="utf-8")
+                lines = md_text.splitlines(keepends=True)
+                replaced = False
+                for idx, line in enumerate(lines):
+                    stripped = line.lstrip()
+                    if not stripped:
+                        continue
+                    if stripped.startswith("# "):
+                        if old_title is None:
+                            old_title = stripped[2:].strip()
+                        eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                        lines[idx] = f"# {new_title}{eol}"
+                        replaced = True
+                    break
+                if replaced:
+                    md_path.write_text("".join(lines), encoding="utf-8")
+                else:
+                    md_path.write_text(f"# {new_title}\n\n{md_text}", encoding="utf-8")
+
+            if old_title is None:
+                old_title = slug
+
+        resp_payload: dict[str, Any] = {
+            "slug": slug,
+            "pinned": final_pinned,
+            "folder_id": final_folder_id,
+        }
+        if has_title and new_title is not None:
+            resp_payload["title"] = new_title
+            resp_payload["previous_title"] = old_title
+        return JSONResponse(resp_payload)
 
     async def stream_audio(request: Request) -> Response:
         slug = request.path_params["slug"]
@@ -706,7 +847,99 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         if target is None or not target.is_dir():
             return JSONResponse({"error": "Transcript not found"}, status_code=404)
         shutil.rmtree(target)
+        with org_lock:
+            org = _load_org(org_path)
+            changed = False
+            if slug in org["pinned"]:
+                org["pinned"] = [s for s in org["pinned"] if s != slug]
+                changed = True
+            if slug in org["assignments"]:
+                org["assignments"].pop(slug, None)
+                changed = True
+            if changed:
+                _save_org(org_path, org)
         return JSONResponse({"deleted": slug})
+
+    async def create_folder(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+        if not isinstance(body, dict) or not isinstance(body.get("name"), str):
+            return JSONResponse({"error": "Folder name must be a non-empty string."}, status_code=400)
+        name = re.sub(r"[\r\n]+", " ", body["name"]).strip()
+        if not name:
+            return JSONResponse({"error": "Folder name cannot be empty."}, status_code=400)
+        if len(name) > 80:
+            return JSONResponse({"error": "Folder name must be 80 characters or fewer."}, status_code=400)
+
+        folder = {
+            "id": f"fld-{uuid.uuid4().hex[:8]}",
+            "name": name,
+            "collapsed": False,
+        }
+        with org_lock:
+            org = _load_org(org_path)
+            org["folders"].append(folder)
+            _save_org(org_path, org)
+            folders = list(org["folders"])
+        return JSONResponse({"folder": folder, "folders": folders}, status_code=201)
+
+    async def update_folder(request: Request) -> JSONResponse:
+        folder_id = request.path_params["folder_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Request body must be a JSON object."}, status_code=400)
+
+        has_name = "name" in body
+        has_collapsed = "collapsed" in body
+        if not (has_name or has_collapsed):
+            return JSONResponse({"error": "Provide name and/or collapsed."}, status_code=400)
+
+        new_name: str | None = None
+        if has_name:
+            if not isinstance(body.get("name"), str):
+                return JSONResponse({"error": "Folder name must be a non-empty string."}, status_code=400)
+            new_name = re.sub(r"[\r\n]+", " ", body["name"]).strip()
+            if not new_name:
+                return JSONResponse({"error": "Folder name cannot be empty."}, status_code=400)
+            if len(new_name) > 80:
+                return JSONResponse({"error": "Folder name must be 80 characters or fewer."}, status_code=400)
+
+        if has_collapsed and not isinstance(body.get("collapsed"), bool):
+            return JSONResponse({"error": "collapsed must be a boolean."}, status_code=400)
+
+        with org_lock:
+            org = _load_org(org_path)
+            target_folder = next((f for f in org["folders"] if f["id"] == folder_id), None)
+            if target_folder is None:
+                return JSONResponse({"error": "Folder not found"}, status_code=404)
+            if has_name and new_name is not None:
+                target_folder["name"] = new_name
+            if has_collapsed:
+                target_folder["collapsed"] = bool(body["collapsed"])
+            _save_org(org_path, org)
+            folders = list(org["folders"])
+            updated = dict(target_folder)
+        return JSONResponse({"folder": updated, "folders": folders})
+
+    async def delete_folder(request: Request) -> JSONResponse:
+        folder_id = request.path_params["folder_id"]
+        with org_lock:
+            org = _load_org(org_path)
+            before_count = len(org["folders"])
+            org["folders"] = [f for f in org["folders"] if f["id"] != folder_id]
+            if len(org["folders"]) == before_count:
+                return JSONResponse({"error": "Folder not found"}, status_code=404)
+            org["assignments"] = {
+                slug: fid for slug, fid in org["assignments"].items() if fid != folder_id
+            }
+            _save_org(org_path, org)
+            folders = list(org["folders"])
+        return JSONResponse({"deleted": folder_id, "folders": folders})
 
     async def get_transcript_skills(request: Request) -> JSONResponse:
         slug = request.path_params["slug"]
@@ -1335,6 +1568,9 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         Route("/api/capabilities", capabilities, methods=["GET"]),
         Route("/api/search", search_transcripts, methods=["GET"]),
         Route("/api/transcripts", list_transcripts, methods=["GET"]),
+        Route("/api/folders", create_folder, methods=["POST"]),
+        Route("/api/folders/{folder_id}", update_folder, methods=["PATCH"]),
+        Route("/api/folders/{folder_id}", delete_folder, methods=["DELETE"]),
         Route("/api/transcripts/{slug}", get_transcript, methods=["GET"]),
         Route("/api/transcripts/{slug}", rename_transcript, methods=["PATCH"]),
         Route("/api/transcripts/{slug}", delete_transcript, methods=["DELETE"]),

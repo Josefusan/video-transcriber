@@ -534,3 +534,124 @@ def test_contextual_auto_naming_strips_screenshot_names_and_uses_memory(tmp_path
     bundle2 = extract_skills(res, max_skills=0, memory_path=mem_path)
     assert bundle2.skills[0].filename == "sales-nav-500-owners.md"
     assert bundle2.skills[0].title == "Sales Navigator 500-Owner List"
+
+
+def test_web_folders_and_pinning(tmp_path: Path) -> None:
+    import asyncio
+
+    from video_transcriber.web import create_app
+
+    for slug, title in [("chat-one", "Outbound Playbook"), ("chat-two", "Inference Notes")]:
+        meta = VideoMetadata(source=f"{slug}.mp4", title=title, is_url=False, duration_seconds=12.0)
+        res = TranscriptResult(
+            metadata=meta,
+            segments=[TranscriptSegment(0.0, 5.0, f"Content for {title}")],
+            method="faster-whisper",
+            model="turbo",
+            language="en",
+        )
+        write_outputs(res, tmp_path / slug, formats=("md", "txt", "json"))
+
+    app = create_app(transcripts_dir=tmp_path)
+
+    async def req(method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+        body_bytes = json.dumps(payload).encode() if payload is not None else b""
+        headers = [(b"content-type", b"application/json")] if payload is not None else []
+        sent = False
+        done = asyncio.Event()
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            await done.wait()
+            return {"type": "http.disconnect"}
+
+        status_code = 0
+        chunks: list[bytes] = []
+
+        async def send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            elif message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    done.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8420),
+        }
+        await app(scope, receive, send)
+        return status_code, json.loads(b"".join(chunks) or b"{}")
+
+    # Create folder
+    code, data = asyncio.run(req("POST", "/api/folders", {"name": "Research"}))
+    assert code == 201
+    folder_id = data["folder"]["id"]
+    assert data["folder"]["name"] == "Research"
+    assert data["folder"]["collapsed"] is False
+
+    # Rename + collapse folder
+    code, data = asyncio.run(
+        req("PATCH", f"/api/folders/{folder_id}", {"name": "AI Research", "collapsed": True})
+    )
+    assert code == 200
+    assert data["folder"]["name"] == "AI Research"
+    assert data["folder"]["collapsed"] is True
+
+    # Pin chat-one and assign chat-two to folder
+    code, data = asyncio.run(req("PATCH", "/api/transcripts/chat-one", {"pinned": True}))
+    assert code == 200
+    assert data["pinned"] is True
+
+    code, data = asyncio.run(
+        req("PATCH", "/api/transcripts/chat-two", {"folder_id": folder_id, "pinned": True})
+    )
+    assert code == 200
+    assert data["folder_id"] == folder_id
+    assert data["pinned"] is True
+
+    # Invalid folder_id returns 404
+    code, _ = asyncio.run(req("PATCH", "/api/transcripts/chat-one", {"folder_id": "fld-missing"}))
+    assert code == 404
+
+    # Listing returns folders, pin order, and annotated items
+    code, listing = asyncio.run(req("GET", "/api/transcripts"))
+    assert code == 200
+    assert len(listing["folders"]) == 1
+    assert listing["pinned"] == ["chat-two", "chat-one"]
+    by_slug = {it["slug"]: it for it in listing["items"]}
+    assert by_slug["chat-one"]["pinned"] is True
+    assert by_slug["chat-one"]["folder_id"] is None
+    assert by_slug["chat-two"]["pinned"] is True
+    assert by_slug["chat-two"]["folder_id"] == folder_id
+
+    # Deleting folder unassigns transcripts without deleting them
+    code, data = asyncio.run(req("DELETE", f"/api/folders/{folder_id}"))
+    assert code == 200
+    assert data["folders"] == []
+
+    code, listing = asyncio.run(req("GET", "/api/transcripts"))
+    assert code == 200
+    by_slug = {it["slug"]: it for it in listing["items"]}
+    assert set(by_slug.keys()) == {"chat-one", "chat-two"}
+    assert by_slug["chat-two"]["folder_id"] is None
+    assert by_slug["chat-two"]["pinned"] is True
+
+    # Unpin chat-one & verify persisted file exists
+    code, data = asyncio.run(req("PATCH", "/api/transcripts/chat-one", {"pinned": False}))
+    assert code == 200
+    assert data["pinned"] is False
+    assert (tmp_path / ".library-organization.json").exists()
