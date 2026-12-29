@@ -55,8 +55,10 @@ def detect_best_device() -> tuple[str, str]:
         import ctranslate2
 
         mps_types = ctranslate2.get_supported_compute_types("mps")
-        if mps_types:
-            return "mps", "float16" if "float16" in mps_types else next(iter(mps_types))
+        # Only auto-select MPS when true FP16 Metal acceleration is available;
+        # otherwise cpu/int8 with BatchedInferencePipeline is faster and safer.
+        if "float16" in mps_types:
+            return "mps", "float16"
     except Exception:
         pass
 
@@ -68,12 +70,20 @@ def _resolve_device_and_compute(device: str, compute_type: str) -> tuple[str, st
         resolved_device, default_compute = detect_best_device()
     else:
         resolved_device = device
-        default_compute = "int8" if resolved_device == "cpu" else "float16"
+        if resolved_device == "mps":
+            try:
+                import ctranslate2
+
+                mps_types = ctranslate2.get_supported_compute_types("mps")
+                default_compute = "float16" if "float16" in mps_types else "float32"
+            except Exception:
+                default_compute = "float32"
+        else:
+            default_compute = "int8" if resolved_device == "cpu" else "float16"
 
     resolved_compute = default_compute if compute_type == "auto" else compute_type
-    # On Apple Silicon MPS, int8 resolves to float16 anyway; keep it explicit.
     if resolved_device == "mps" and resolved_compute == "int8":
-        resolved_compute = "float16"
+        resolved_compute = default_compute
     return resolved_device, resolved_compute
 
 
