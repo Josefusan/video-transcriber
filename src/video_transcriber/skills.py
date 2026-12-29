@@ -234,9 +234,21 @@ def _clean_phrase_candidate(raw: str | None) -> str | None:
     return candidate
 
 
+_IMAGE_HEADING_RE = re.compile(
+    r"^(?:Image\s+\d+:\s*(?P<img_title>.+)|(?:\d+[.)]\s+|#{1,3}\s+)(?P<num_title>[A-Za-z0-9][^\n]{2,80}))$"
+)
+
+
 def _detect_explicit_cue(paragraph_text: str) -> tuple[float, str | None]:
-    """Check the opening 180 chars of a paragraph for a spoken topic shift."""
-    head = paragraph_text[:180]
+    """Check the opening 180 chars of a paragraph for a spoken or visual topic shift."""
+    stripped = paragraph_text.strip()
+    img_m = _IMAGE_HEADING_RE.match(stripped)
+    if img_m:
+        raw_title = (img_m.group("img_title") or img_m.group("num_title") or "").strip(" .:-")
+        if raw_title:
+            return 2.2, raw_title
+
+    head = stripped[:180]
     m = _EXPLICIT_TRANSITION_RE.search(head)
     if not m:
         return 0.0, None
@@ -284,10 +296,11 @@ def _segment_paragraphs_into_topics(
     *,
     max_skills: int = 8,
     min_words_per_skill: int = 110,
+    is_image_source: bool = False,
 ) -> list[tuple[list[tuple[float, float, str]], str | None]]:
     """Deterministically segment timestamped paragraphs into coherent topics.
 
-    Combines spoken discourse transition cues with TextTiling sliding-window
+    Combines spoken/visual discourse transition cues with TextTiling sliding-window
     TF-IDF lexical depth valleys and duration/word-count balance constraints.
     """
     n = len(paragraphs)
@@ -295,16 +308,42 @@ def _segment_paragraphs_into_topics(
         return []
 
     total_words = sum(len(p[2].split()) for p in paragraphs)
-    if n <= 2 or total_words < max(80, min_words_per_skill):
+    min_floor = 24 if is_image_source else 80
+    if n <= 1 or total_words < max(min_floor, min_words_per_skill if not is_image_source else 24):
+        _, hint = _detect_explicit_cue(paragraphs[0][2])
+        return [(paragraphs, hint)]
+
+    # For dense images/slides with explicit visual headings, split directly on headings
+    if is_image_source:
+        heading_indices = [
+            i for i, p in enumerate(paragraphs) if _IMAGE_HEADING_RE.match(p[2].strip())
+        ]
+        if len(heading_indices) >= 2:
+            chosen_h = sorted(set([0, *heading_indices, n]))
+            # Drop empty/tiny leading preamble if heading_indices[0] == 0
+            chosen_h = [c for idx_c, c in enumerate(chosen_h) if idx_c == 0 or c != chosen_h[idx_c - 1]]
+            groups_h: list[tuple[list[tuple[float, float, str]], str | None]] = []
+            for a, b in zip(chosen_h, chosen_h[1:], strict=False):
+                if len(groups_h) >= max_skills:
+                    prev_paras, prev_hint = groups_h[-1]
+                    groups_h[-1] = (prev_paras + paragraphs[a:b], prev_hint)
+                else:
+                    _, h_hint = _detect_explicit_cue(paragraphs[a][2])
+                    groups_h.append((paragraphs[a:b], h_hint))
+            return groups_h
+
+    if n <= 2:
         _, hint = _detect_explicit_cue(paragraphs[0][2])
         return [(paragraphs, hint)]
 
     # Decide target skill count deterministically from transcript length
-    suggested_max = max(2, min(max_skills, max(2, round(total_words / 550) + 1)))
-    if total_words < 450:
-        suggested_max = min(suggested_max, 3)
-    elif total_words < 1600:
-        suggested_max = min(suggested_max, 5)
+    divisor = 120 if is_image_source else 550
+    suggested_max = max(2, min(max_skills, max(2, round(total_words / divisor) + 1)))
+    if not is_image_source:
+        if total_words < 450:
+            suggested_max = min(suggested_max, 3)
+        elif total_words < 1600:
+            suggested_max = min(suggested_max, 5)
     target_k = min(max_skills, suggested_max)
 
     para_tokens = [_tokenize_content(p[2]) for p in paragraphs]
@@ -661,7 +700,12 @@ def extract_skills(
     min_words_per_skill: int = 110,
 ) -> SkillBundle:
     """Deterministically parse a video transcript into topic-segmented Agent Skills."""
-    raw_paras = group_segments_into_paragraphs(result.segments)
+    is_img = (result.metadata.extractor or "").lower() == "image-ocr"
+    raw_paras = (
+        [(seg.start, seg.text.strip()) for seg in result.segments if seg.text.strip()]
+        if is_img
+        else group_segments_into_paragraphs(result.segments)
+    )
     if not raw_paras:
         return SkillBundle(
             source_title=result.metadata.title,
@@ -688,10 +732,12 @@ def extract_skills(
         end_ts = raw_paras[i + 1][0] if i + 1 < len(raw_paras) else max(last_end, start_ts + 1.0)
         paragraphs.append((start_ts, end_ts, text))
 
+    eff_min_words = min(min_words_per_skill, 20) if is_img else max(30, min_words_per_skill)
     topic_groups = _segment_paragraphs_into_topics(
         paragraphs,
         max_skills=max(1, min(max_skills, 15)),
-        min_words_per_skill=max(30, min_words_per_skill),
+        min_words_per_skill=eff_min_words,
+        is_image_source=is_img,
     )
 
     topic_texts = [" ".join(p[2] for p in grp) for grp, _ in topic_groups]

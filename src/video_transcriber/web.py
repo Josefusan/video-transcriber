@@ -36,13 +36,14 @@ from .formatters import (
     write_outputs,
 )
 from .models import TranscriptSegment
+from .ocr import IMAGE_EXTENSIONS, detect_ocr_engine, extract_text_from_images
 from .skills import (
     build_skill_bundle_zip,
     extract_skills,
     load_transcript_result,
     write_skill_bundle,
 )
-from .sources import get_video_metadata, slugify
+from .sources import get_video_metadata, is_image_source, slugify
 from .transcribers import TranscriptionCancelled, detect_best_device, transcribe_video
 
 try:
@@ -130,6 +131,28 @@ def _safe_transcript_dir(base_dir: Path, slug: str) -> Path | None:
     return target
 
 
+_IMAGE_MIME_FALLBACKS = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
+
+
+def _find_image_file(folder: Path) -> Path | None:
+    for ext in sorted(IMAGE_EXTENSIONS):
+        candidate = folder / f"image{ext}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _find_audio_file(folder: Path) -> Path | None:
     if not folder.is_dir():
         return None
@@ -182,6 +205,7 @@ def _list_saved_transcripts(transcripts_dir: Path) -> list[dict[str, Any]]:
         ]
         mtime = entry.stat().st_mtime
         has_audio = bool(_find_audio_file(entry))
+        has_image = bool(_find_image_file(entry))
 
         if json_path.exists():
             try:
@@ -189,8 +213,9 @@ def _list_saved_transcripts(transcripts_dir: Path) -> list[dict[str, Any]]:
                 meta = data.get("metadata") or {}
                 segments = data.get("segments") or []
                 full_text = " ".join(s.get("text", "") for s in segments)
-                dur = meta.get("duration_seconds")
-                if dur is None and segments:
+                is_img = (meta.get("extractor") or "").lower() == "image-ocr" or has_image
+                dur = None if is_img else meta.get("duration_seconds")
+                if not is_img and dur is None and segments:
                     dur = segments[-1].get("end")
                 items.append(
                     {
@@ -208,6 +233,8 @@ def _list_saved_transcripts(transcripts_dir: Path) -> list[dict[str, Any]]:
                         "word_count": len(full_text.split()),
                         "formats": formats,
                         "has_audio": has_audio,
+                        "has_image": has_image,
+                        "source_kind": "image" if is_img else "video",
                         "updated_at": mtime,
                     }
                 )
@@ -232,6 +259,8 @@ def _list_saved_transcripts(transcripts_dir: Path) -> list[dict[str, Any]]:
                 "word_count": len(text.split()),
                 "formats": formats,
                 "has_audio": has_audio,
+                "has_image": has_image,
+                "source_kind": "image" if has_image else "video",
                 "updated_at": mtime,
             }
         )
@@ -361,8 +390,10 @@ def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] |
 
     meta = data.get("metadata") or {"title": slug}
     segments = data.get("segments") or []
-    dur = meta.get("duration_seconds")
-    if dur is None and segments:
+    image_path = _find_image_file(target)
+    is_img = (meta.get("extractor") or "").lower() == "image-ocr" or bool(image_path)
+    dur = None if is_img else meta.get("duration_seconds")
+    if not is_img and dur is None and segments:
         dur = segments[-1].get("end")
     meta["duration_seconds"] = dur
     meta["duration_formatted"] = format_timestamp(dur) if dur is not None else None
@@ -386,6 +417,9 @@ def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] |
         "segments": segments,
         "has_audio": bool(audio_path),
         "audio_url": f"/api/transcripts/{slug}/audio" if audio_path else None,
+        "has_image": bool(image_path),
+        "image_url": f"/api/transcripts/{slug}/image" if image_path else None,
+        "source_kind": "image" if is_img else "video",
         "formats": {
             "md": md_content,
             "txt": txt_content,
@@ -403,6 +437,14 @@ def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] |
 
 def _infer_stage_and_progress(message: str, current_progress: int) -> tuple[str | None, int]:
     lower = message.lower()
+    if "downloading image" in lower:
+        return "Downloading image", max(current_progress, 25)
+    if "running local ocr" in lower:
+        return "Extracting text (OCR)", max(current_progress, 55)
+    if "compiling native macos apple vision" in lower:
+        return "Compiling Vision OCR", max(current_progress, 40)
+    if "extracted" in lower and "text block" in lower:
+        return "Formatting & saving", max(current_progress, 90)
     if "inspecting source" in lower:
         return "Inspecting source", max(current_progress, 6)
     if "checking youtube captions" in lower or "checking site subtitles" in lower:
@@ -455,6 +497,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             {
                 "device": best_device,
                 "compute_type": best_compute,
+                "ocr_engine": detect_ocr_engine(),
                 "cpu_count": os.cpu_count() or 4,
                 "recommended_model": "turbo",
                 "models": ["tiny", "base", "small", "turbo", "distil-large-v3", "medium", "large-v3"],
@@ -564,6 +607,23 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             "application/octet-stream",
         )
         return FileResponse(audio_path, media_type=media_type)
+
+    async def stream_image(request: Request) -> Response:
+        slug = request.path_params["slug"]
+        target = _safe_transcript_dir(base_dir, slug)
+        if target is None:
+            return JSONResponse({"error": "Invalid transcript slug"}, status_code=400)
+        if not target.is_dir():
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+        image_path = _find_image_file(target)
+        if image_path is None:
+            return JSONResponse({"error": "Image file not found"}, status_code=404)
+        guessed, _ = mimetypes.guess_type(str(image_path))
+        media_type = guessed or _IMAGE_MIME_FALLBACKS.get(
+            image_path.suffix.lower(),
+            "image/png",
+        )
+        return FileResponse(image_path, media_type=media_type)
 
     async def download_transcript(request: Request) -> Response:
         slug = request.path_params["slug"]
@@ -710,6 +770,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         device: str,
         batch_size: int,
         initial_prompt: str | None = None,
+        image_sources: list[str] | None = None,
         cleanup_dir: Path | None = None,
         override_title: str | None = None,
     ) -> None:
@@ -764,21 +825,30 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             job.publish("segment", {"segment": item})
 
         try:
-            result = transcribe_video(
-                source,
-                mode=mode,
-                model_size=model_size,
-                language=language or None,
-                allow_auto_captions=allow_auto_captions,
-                device=device,
-                batch_size=batch_size,
-                initial_prompt=initial_prompt,
-                keep_audio_dir=audio_staging_dir,
-                log=on_log,
-                on_progress=on_progress,
-                on_segment=on_segment,
-                cancel_event=job.cancel_event,
-            )
+            if image_sources:
+                result = extract_text_from_images(
+                    image_sources,
+                    language=language or None,
+                    title=override_title,
+                    keep_image_dir=audio_staging_dir,
+                    log=on_log,
+                )
+            else:
+                result = transcribe_video(
+                    source,
+                    mode=mode,
+                    model_size=model_size,
+                    language=language or None,
+                    allow_auto_captions=allow_auto_captions,
+                    device=device,
+                    batch_size=batch_size,
+                    initial_prompt=initial_prompt,
+                    keep_audio_dir=audio_staging_dir,
+                    log=on_log,
+                    on_progress=on_progress,
+                    on_segment=on_segment,
+                    cancel_event=job.cancel_event,
+                )
             if override_title:
                 result.metadata.title = override_title
 
@@ -787,7 +857,9 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             vid_suffix = f"-{vid}" if vid and slugify(vid) != slug else ""
             folder_name = f"{slug}{vid_suffix}"
             out_dir = base_dir / folder_name
-            write_outputs(result, out_dir, list(_ALL_FORMATS))
+            is_img = (result.metadata.extractor or "").lower() == "image-ocr"
+            out_formats = ["md", "txt", "json"] if is_img else list(_ALL_FORMATS)
+            write_outputs(result, out_dir, out_formats)
 
             staged_audio = _find_audio_file(audio_staging_dir)
             if staged_audio is not None:
@@ -796,7 +868,15 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                     old_audio.unlink(missing_ok=True)
                 shutil.move(str(staged_audio), str(out_dir / staged_audio.name))
 
+            staged_image = _find_image_file(audio_staging_dir)
+            if staged_image is not None:
+                old_img = _find_image_file(out_dir)
+                if old_img is not None and old_img.name != staged_image.name:
+                    old_img.unlink(missing_ok=True)
+                shutil.move(str(staged_image), str(out_dir / staged_image.name))
+
             saved_audio = _find_audio_file(out_dir)
+            saved_image = _find_image_file(out_dir)
 
             job.slug = folder_name
             job.status = "completed"
@@ -804,7 +884,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             job.progress = 100
             job.eta_seconds = 0
             job.finished_at = time.time()
-            job.logs.append(f"Saved transcript to {out_dir}")
+            job.logs.append(f"Saved output to {out_dir}")
             job.publish(
                 "complete",
                 {
@@ -815,7 +895,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                             **result.metadata.to_dict(),
                             "duration_formatted": (
                                 format_timestamp(result.metadata.duration_seconds)
-                                if result.metadata.duration_seconds is not None
+                                if result.metadata.duration_seconds is not None and not is_img
                                 else None
                             ),
                         },
@@ -827,14 +907,17 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                         "segments": [s.to_dict() for s in result.segments],
                         "has_audio": bool(saved_audio),
                         "audio_url": f"/api/transcripts/{folder_name}/audio" if saved_audio else None,
+                        "has_image": bool(saved_image),
+                        "image_url": f"/api/transcripts/{folder_name}/image" if saved_image else None,
+                        "source_kind": "image" if is_img or saved_image else "video",
                         "formats": {
                             "md": render_markdown(result),
                             "txt": render_text(result),
-                            "srt": render_srt(result),
-                            "vtt": render_vtt(result),
+                            "srt": "" if is_img else render_srt(result),
+                            "vtt": "" if is_img else render_vtt(result),
                             "json": render_json(result),
                         },
-                        "available_formats": list(_ALL_FORMATS),
+                        "available_formats": out_formats,
                     },
                 },
             )
@@ -861,30 +944,62 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         content_type = request.headers.get("content-type", "")
         cleanup_dir: Path | None = None
         override_title: str | None = None
+        image_sources: list[str] | None = None
 
         if "multipart/form-data" in content_type:
             form = await request.form()
-            upload = form.get("file")
-            if upload is None or not hasattr(upload, "read"):
-                return JSONResponse({"error": "No media file uploaded."}, status_code=400)
+            uploads = [u for u in form.getlist("files") if hasattr(u, "read")]
+            if not uploads:
+                uploads = [u for u in form.getlist("file") if hasattr(u, "read")]
+            if not uploads:
+                return JSONResponse({"error": "No media or image file uploaded."}, status_code=400)
 
-            filename = getattr(upload, "filename", None) or "upload.mp4"
             cleanup_dir = Path(tempfile.mkdtemp(prefix="vt-upload-"))
-            safe_name = Path(filename).name
-            dest = cleanup_dir / safe_name
-            data = await upload.read()
-            if not data:
+            saved_paths: list[Path] = []
+            for idx, upload in enumerate(uploads):
+                filename = getattr(upload, "filename", None) or f"upload-{idx + 1}.bin"
+                safe_name = Path(filename).name
+                if (cleanup_dir / safe_name).exists():
+                    safe_name = f"{Path(safe_name).stem}-{idx + 1}{Path(safe_name).suffix}"
+                dest = cleanup_dir / safe_name
+                data = await upload.read()
+                if data:
+                    dest.write_bytes(data)
+                    saved_paths.append(dest)
+
+            if not saved_paths:
                 shutil.rmtree(cleanup_dir, ignore_errors=True)
                 return JSONResponse({"error": "Uploaded file is empty."}, status_code=400)
-            dest.write_bytes(data)
 
-            source = str(dest)
-            source_label = safe_name
-            override_title = Path(safe_name).stem
-            mode = str(form.get("mode") or "whisper")
-            if mode == "captions":
-                mode = "whisper"
-            model_size = str(form.get("model") or "turbo")
+            all_images = all(
+                p.suffix.lower() in IMAGE_EXTENSIONS
+                or str(getattr(uploads[i], "content_type", "")).startswith("image/")
+                for i, p in enumerate(saved_paths)
+            )
+            if all_images:
+                image_sources = [str(p) for p in saved_paths]
+                source = image_sources[0]
+                source_label = (
+                    saved_paths[0].name
+                    if len(saved_paths) == 1
+                    else f"{saved_paths[0].name} (+{len(saved_paths) - 1} images)"
+                )
+                override_title = (
+                    saved_paths[0].stem
+                    if len(saved_paths) == 1
+                    else f"{saved_paths[0].stem} (+{len(saved_paths) - 1} more)"
+                )
+                mode = "auto"
+                model_size = "ocr"
+            else:
+                source = str(saved_paths[0])
+                source_label = saved_paths[0].name
+                override_title = saved_paths[0].stem
+                mode = str(form.get("mode") or "whisper")
+                if mode == "captions":
+                    mode = "whisper"
+                model_size = str(form.get("model") or "turbo")
+
             language = str(form.get("language") or "").strip() or None
             allow_auto_captions = str(form.get("allow_auto_captions", "true")).lower() != "false"
             device = str(form.get("device") or "auto")
@@ -895,12 +1010,14 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             source = str(body.get("source") or "").strip()
             if not source:
                 return JSONResponse(
-                    {"error": "Please enter a video URL or local file path."},
+                    {"error": "Please enter a video URL, image URL, or local file path."},
                     status_code=400,
                 )
             source_label = source
+            if is_image_source(source):
+                image_sources = [source]
             mode = str(body.get("mode") or "auto")
-            model_size = str(body.get("model") or "turbo")
+            model_size = "ocr" if image_sources else str(body.get("model") or "turbo")
             language = str(body.get("language") or "").strip() or None
             allow_auto_captions = bool(body.get("allow_auto_captions", True))
             device = str(body.get("device") or "auto")
@@ -928,6 +1045,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                 "device": device,
                 "batch_size": max(1, min(batch_size, 32)),
                 "initial_prompt": initial_prompt,
+                "image_sources": image_sources,
                 "cleanup_dir": cleanup_dir,
                 "override_title": override_title,
             },
@@ -1014,6 +1132,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         Route("/api/transcripts/{slug}", rename_transcript, methods=["PATCH"]),
         Route("/api/transcripts/{slug}", delete_transcript, methods=["DELETE"]),
         Route("/api/transcripts/{slug}/audio", stream_audio, methods=["GET"]),
+        Route("/api/transcripts/{slug}/image", stream_image, methods=["GET"]),
         Route("/api/transcripts/{slug}/download/{fmt}", download_transcript, methods=["GET"]),
         Route("/api/transcripts/{slug}/skills", get_transcript_skills, methods=["GET"]),
         Route("/api/transcripts/{slug}/skills", generate_transcript_skills, methods=["POST"]),

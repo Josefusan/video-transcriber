@@ -28,6 +28,7 @@ from video_transcriber.mcp_server import (
 )
 from video_transcriber.mcp_server import transcribe_video as mcp_transcribe_video
 from video_transcriber.models import TranscriptResult, TranscriptSegment, VideoMetadata
+from video_transcriber.ocr import _reconstruct_layout_blocks
 from video_transcriber.skills import (
     build_skill_bundle_zip,
     extract_skills,
@@ -36,6 +37,8 @@ from video_transcriber.skills import (
 from video_transcriber.sources import (
     extract_youtube_id,
     is_direct_media_url,
+    is_image_file,
+    is_image_url,
     is_url,
     slugify,
 )
@@ -419,3 +422,36 @@ def test_deterministic_topic_skill_extraction(tmp_path: Path) -> None:
 
     archive = build_skill_bundle_zip(bundle_a)
     assert archive[:2] == b"PK"
+
+
+def test_image_ocr_layout_and_image_to_skills() -> None:
+    assert is_image_file("/tmp/slide.png")
+    assert is_image_file("infographic.WEBP")
+    assert not is_image_file("clip.mp4")
+    assert is_image_url("https://pbs.twimg.com/media/abc?format=jpg&name=large")
+    assert is_image_url("https://cdn.example.com/diagram.png")
+    assert not is_image_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    observations = [
+        {"text": "1. Cold Email Deliverability", "confidence": 0.99, "x": 0.05, "y": 0.05, "w": 0.5, "h": 0.05},
+        {"text": "Always buy .com domains on Porkbun.", "confidence": 0.98, "x": 0.05, "y": 0.14, "w": 0.6, "h": 0.03},
+        {"text": "Keep bounce rate under 1%.", "confidence": 0.98, "x": 0.05, "y": 0.18, "w": 0.4, "h": 0.03},
+        {"text": "2. LLM Inference Optimization", "confidence": 0.99, "x": 0.05, "y": 0.40, "w": 0.5, "h": 0.05},
+        {"text": "Use PagedAttention and continuous batching in vLLM.", "confidence": 0.98, "x": 0.05, "y": 0.49, "w": 0.7, "h": 0.03},
+    ]
+    blocks = _reconstruct_layout_blocks(observations)
+    assert len(blocks) == 4
+    assert blocks[0] == "1. Cold Email Deliverability"
+    assert "Porkbun" in blocks[1] and "1%" in blocks[1]
+    assert blocks[2] == "2. LLM Inference Optimization"
+
+    meta = VideoMetadata(source="slide.png", title="Slide Deck", is_url=False, extractor="image-ocr")
+    segs = [
+        TranscriptSegment(i * 5.0, i * 5.0 + 3.0, b)
+        for i, b in enumerate(blocks)
+    ]
+    res = TranscriptResult(metadata=meta, segments=segs, method="apple-vision-ocr", language="en")
+    bundle = extract_skills(res, max_skills=4)
+    assert bundle.skill_count == 2
+    assert "Deliverability" in bundle.skills[0].title
+    assert "Inference" in bundle.skills[1].title

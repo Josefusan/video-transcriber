@@ -17,6 +17,7 @@ from .formatters import (
     render_vtt,
     write_outputs,
 )
+from .ocr import extract_text_from_images
 from .skills import extract_skills as _extract_skills
 from .skills import load_transcript_result, write_skill_bundle
 from .sources import get_video_metadata
@@ -224,6 +225,68 @@ def extract_skills_from_transcript(
             }
             for sk in bundle.skills
         ],
+    }
+
+
+@mcp.tool()
+def extract_text_and_skills_from_images(
+    image_sources: list[str],
+    output_dir: str | None = None,
+    language: str | None = None,
+    generate_skills: bool = True,
+    max_skills: int = 8,
+) -> dict[str, Any]:
+    """Run local OCR (Apple Vision / Tesseract) on one or more images or image URLs, and optionally parse into topic SKILL.md files.
+
+    Args:
+        image_sources: List of local image paths (.png, .jpg, .webp, .heic, etc.) or direct image URLs.
+        output_dir: Optional directory to save extracted text (md, txt, json) and skills/.
+        language: Optional language code (e.g. 'en'). Auto-detected if omitted.
+        generate_skills: Whether to deterministically parse the extracted text into topic SKILL.md files.
+        max_skills: Maximum number of topic skills to generate (default: 8).
+    """
+    with contextlib.redirect_stdout(sys.stderr):
+        out_path = Path(output_dir).expanduser().resolve() if output_dir else None
+        result = extract_text_from_images(
+            image_sources,
+            language=language,
+            keep_image_dir=out_path,
+            log=_stderr_log,
+        )
+        saved_files: dict[str, str] = {}
+        if out_path:
+            written = write_outputs(result, out_path, ["md", "txt", "json"])
+            saved_files = {fmt: str(p) for fmt, p in written.items()}
+
+        skills_payload: list[dict[str, Any]] = []
+        skill_files: dict[str, str] = {}
+        if generate_skills:
+            bundle = _extract_skills(result, max_skills=max_skills)
+            if out_path:
+                written_skills = write_skill_bundle(bundle, out_path / "skills")
+                skill_files = {name: str(p) for name, p in written_skills.items()}
+            skills_payload = [
+                {
+                    "slug": sk.slug,
+                    "title": sk.title,
+                    "description": sk.description,
+                    "keywords": sk.keywords,
+                    "markdown": sk.markdown,
+                }
+                for sk in bundle.skills
+            ]
+
+    return {
+        "metadata": result.metadata.to_dict(),
+        "method": result.method,
+        "word_count": len(result.full_text.split()),
+        "block_count": len(result.segments),
+        "text": render_text(result),
+        "markdown": render_markdown(result),
+        "saved_files": saved_files,
+        "skill_files": skill_files,
+        "skill_count": len(skills_payload),
+        "skills": skills_payload,
     }
 
 

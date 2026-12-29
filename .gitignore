@@ -20,7 +20,7 @@ outputs/
 *.srt
 *.vtt
 
-# Downloaded or local video/audio media
+# Downloaded or local video/audio/image media
 *.mp4
 *.mov
 *.mkv
@@ -35,6 +35,15 @@ outputs/
 *.aac
 *.opus
 *.aiff
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.heic
+*.heif
+*.gif
+*.bmp
+*.tiff
 
 # Environment & secrets
 .env

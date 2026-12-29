@@ -37,10 +37,45 @@ _DIRECT_MEDIA_EXTS = {
     ".opus",
 }
 
+_IMAGE_EXTS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".heic",
+    ".heif",
+    ".tif",
+    ".tiff",
+    ".bmp",
+    ".gif",
+}
+
 
 def is_url(source: str) -> bool:
     parsed = urlparse(source.strip())
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def is_image_url(source: str) -> bool:
+    if not is_url(source):
+        return False
+    parsed = urlparse(source.strip())
+    if Path(parsed.path.lower()).suffix in _IMAGE_EXTS:
+        return True
+    # Common CDN image query formats (e.g. pbs.twimg.com/media/... ?format=jpg)
+    qs = parse_qs(parsed.query)
+    fmt = (qs.get("format") or [""])[0].lower()
+    return f".{fmt}" in _IMAGE_EXTS
+
+
+def is_image_file(source: str) -> bool:
+    if is_url(source):
+        return False
+    return Path(source.strip()).suffix.lower() in _IMAGE_EXTS
+
+
+def is_image_source(source: str) -> bool:
+    return is_image_file(source) or is_image_url(source)
 
 
 def is_direct_media_url(source: str) -> bool:
@@ -104,6 +139,29 @@ def _probe_local_duration(path: Path) -> float | None:
 
 
 def get_video_metadata(source: str) -> VideoMetadata:
+    if is_image_source(source):
+        if is_url(source):
+            parsed = urlparse(source.strip())
+            stem = Path(parsed.path).stem or "image"
+            return VideoMetadata(
+                source=source,
+                title=stem,
+                is_url=True,
+                channel="Image",
+                extractor="image-ocr",
+                webpage_url=source,
+            )
+        path = Path(source).expanduser().resolve()
+        if not path.exists():
+            raise FileNotFoundError(f"Image file not found: {path}")
+        return VideoMetadata(
+            source=str(path),
+            title=path.stem,
+            is_url=False,
+            channel="Image",
+            extractor="image-ocr",
+        )
+
     if not is_url(source):
         path = Path(source).expanduser().resolve()
         if not path.exists():

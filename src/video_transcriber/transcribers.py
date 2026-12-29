@@ -23,10 +23,12 @@ import yt_dlp
 from youtube_transcript_api import YouTubeTranscriptApi
 
 from .models import TranscriptResult, TranscriptSegment, VideoMetadata
+from .ocr import extract_text_from_image
 from .sources import (
     extract_youtube_id,
     get_video_metadata,
     is_direct_media_url,
+    is_image_source,
     prepare_audio,
 )
 
@@ -815,6 +817,15 @@ def transcribe_video(
         raise TranscriptionCancelled("Transcription cancelled.")
 
     logger = log or (lambda msg: print(msg, file=sys.stderr))
+    if is_image_source(source):
+        logger(f"Image source detected: {source}")
+        return extract_text_from_image(
+            source,
+            language=language,
+            keep_image_dir=keep_audio_dir,
+            log=logger,
+        )
+
     logger(f"Inspecting source: {source}")
     metadata: VideoMetadata = get_video_metadata(source)
     logger(f"Title: {metadata.title}")
