@@ -8,13 +8,17 @@ import pytest
 
 from video_transcriber.cli import build_parser
 from video_transcriber.formatters import (
+    _escape_cue_text,
+    _wrap_cue_lines,
     format_srt_timestamp,
     format_timestamp,
+    format_vtt_timestamp,
     group_segments_into_paragraphs,
     render_json,
     render_markdown,
     render_srt,
     render_text,
+    render_vtt,
     write_outputs,
 )
 from video_transcriber.mcp_server import (
@@ -24,13 +28,21 @@ from video_transcriber.mcp_server import (
 )
 from video_transcriber.mcp_server import transcribe_video as mcp_transcribe_video
 from video_transcriber.models import TranscriptResult, TranscriptSegment, VideoMetadata
+from video_transcriber.skills import (
+    build_skill_bundle_zip,
+    extract_skills,
+    write_skill_bundle,
+)
 from video_transcriber.sources import (
     extract_youtube_id,
     is_direct_media_url,
     is_url,
     slugify,
 )
-from video_transcriber.transcribers import _parse_vtt_or_srt
+from video_transcriber.transcribers import (
+    _filter_quiet_hallucinations,
+    _parse_vtt_or_srt,
+)
 from video_transcriber.web import _infer_stage_and_progress, _safe_transcript_dir, create_app
 
 
@@ -146,7 +158,49 @@ def test_cli_parser_defaults() -> None:
     args = parser.parse_args(["https://youtu.be/abc123"])
     assert args.mode == "auto"
     assert args.model == "base"
-    assert args.formats == "md,txt,srt,json"
+    assert args.formats == "md,txt,srt,vtt,json"
+    assert args.prompt is None
+
+
+def test_vein_vtt_cjk_and_hallucination_guard() -> None:
+    import numpy as np
+
+    assert format_vtt_timestamp(61.5) == "00:01:01.500"
+    escaped = _escape_cue_text("<b>hello</b> {x} a --> b")
+    assert "<\u2060" in escaped
+    assert "{\u2060" in escaped
+    assert "--\u2060>" in escaped
+
+    wrapped = _wrap_cue_lines("This is a reasonably long subtitle line that should wrap cleanly across two lines.")
+    assert len(wrapped) <= 2
+
+    meta = VideoMetadata(source="local.mp4", title="CJK Demo", is_url=False)
+    cjk_result = TranscriptResult(
+        metadata=meta,
+        segments=[
+            TranscriptSegment(0.0, 2.0, "こんにちは"),
+            TranscriptSegment(2.0, 4.0, "世界"),
+        ],
+        method="faster-whisper",
+        language="ja",
+    )
+    assert cjk_result.full_text == "こんにちは世界"
+    vtt = render_vtt(cjk_result)
+    assert vtt.startswith("WEBVTT")
+    assert "00:00:00.000 --> 00:00:02.000" in vtt
+
+    # Quiet hallucination guard drops silent phantom phrases while preserving speech
+    sr = 16000
+    rng = np.random.default_rng(42)
+    audio = (1e-4 * rng.standard_normal(sr * 10)).astype(np.float32)
+    t = np.linspace(0, 2.0, sr * 2, endpoint=False)
+    audio[sr * 1 : sr * 3] += (0.25 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    segs = [
+        TranscriptSegment(1.0, 3.0, "Real spoken sentence."),
+        TranscriptSegment(6.0, 7.5, "Thank you for watching."),
+    ]
+    kept = _filter_quiet_hallucinations(audio, segs, sample_rate=sr)
+    assert [s.text for s in kept] == ["Real spoken sentence."]
 
 
 def test_mcp_server_tools_and_execution(tmp_path: Path) -> None:
@@ -213,16 +267,31 @@ def test_web_app_routes_and_security(tmp_path: Path) -> None:
         language="en",
         model="base",
     )
-    write_outputs(res, tmp_path / "web-ui-sample", ["md", "txt", "srt", "json"])
+    write_outputs(res, tmp_path / "web-ui-sample", ["md", "txt", "srt", "vtt", "json"])
+    (tmp_path / "web-ui-sample" / "audio.mp3").write_bytes(b"ID3" + b"\x00" * 64)
 
     app = create_app(transcripts_dir=tmp_path)
 
-    async def asgi_get(path: str) -> tuple[int, bytes]:
+    async def asgi_req(
+        method: str,
+        path: str,
+        *,
+        query: str = "",
+        body_bytes: bytes = b"",
+        headers: list[tuple[bytes, bytes]] | None = None,
+    ) -> tuple[int, bytes]:
         status_code = 500
         chunks: list[bytes] = []
+        sent_body = False
+        done_event = asyncio.Event()
 
         async def receive():
-            return {"type": "http.request", "body": b"", "more_body": False}
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            await done_event.wait()
+            return {"type": "http.disconnect"}
 
         async def send(msg):
             nonlocal status_code
@@ -235,37 +304,118 @@ def test_web_app_routes_and_security(tmp_path: Path) -> None:
             "type": "http",
             "asgi": {"version": "3.0"},
             "http_version": "1.1",
-            "method": "GET",
+            "method": method,
             "scheme": "http",
             "path": path,
             "raw_path": path.encode(),
-            "query_string": b"",
-            "headers": [],
+            "query_string": query.encode(),
+            "headers": headers or [],
             "client": ("127.0.0.1", 12345),
             "server": ("127.0.0.1", 8420),
         }
         await app(scope, receive, send)
         return status_code, b"".join(chunks)
 
-    code, html = asyncio.run(asgi_get("/"))
+    code, html = asyncio.run(asgi_req("GET", "/"))
     assert code == 200
     assert b"Video Transcriber" in html
 
-    code, caps_body = asyncio.run(asgi_get("/api/capabilities"))
+    code, caps_body = asyncio.run(asgi_req("GET", "/api/capabilities"))
     assert code == 200
     caps = json.loads(caps_body)
     assert caps["device"] in {"cpu", "mps", "cuda"}
     assert "turbo" in caps["models"]
 
-    code, body = asyncio.run(asgi_get("/api/transcripts"))
+    code, body = asyncio.run(asgi_req("GET", "/api/transcripts"))
     assert code == 200
     items = json.loads(body)["items"]
     assert len(items) == 1
     assert items[0]["slug"] == "web-ui-sample"
+    assert items[0]["has_audio"] is True
 
-    code, detail = asyncio.run(asgi_get("/api/transcripts/web-ui-sample"))
+    code, search_body = asyncio.run(asgi_req("GET", "/api/search", query="q=studio"))
     assert code == 200
-    assert "Hello web studio." in json.loads(detail)["formats"]["md"]
+    hits = json.loads(search_body)["results"]
+    assert len(hits) == 1
+    assert hits[0]["slug"] == "web-ui-sample"
+    assert hits[0]["match"].lower() == "studio"
 
-    code, _ = asyncio.run(asgi_get("/api/transcripts/does-not-exist"))
+    code, rename_body = asyncio.run(
+        asgi_req(
+            "PATCH",
+            "/api/transcripts/web-ui-sample",
+            body_bytes=json.dumps({"title": "Renamed Studio"}).encode(),
+            headers=[(b"content-type", b"application/json")],
+        )
+    )
+    assert code == 200
+    assert json.loads(rename_body)["title"] == "Renamed Studio"
+
+    code, audio_bytes = asyncio.run(
+        asgi_req(
+            "GET",
+            "/api/transcripts/web-ui-sample/audio",
+            headers=[(b"range", b"bytes=0-15")],
+        )
+    )
+    assert code in {200, 206}
+    assert len(audio_bytes) > 0
+
+    code, detail = asyncio.run(asgi_req("GET", "/api/transcripts/web-ui-sample"))
+    assert code == 200
+    detail_data = json.loads(detail)
+    assert detail_data["metadata"]["title"] == "Renamed Studio"
+    assert "Hello web studio." in detail_data["formats"]["md"]
+    assert "WEBVTT" in detail_data["formats"]["vtt"]
+
+    code, _ = asyncio.run(asgi_req("GET", "/api/transcripts/does-not-exist"))
     assert code == 404
+
+    # Skills API endpoints
+    code, skills_post = asyncio.run(
+        asgi_req(
+            "POST",
+            "/api/transcripts/web-ui-sample/skills",
+            body_bytes=json.dumps({"max_skills": 4}).encode(),
+            headers=[(b"content-type", b"application/json")],
+        )
+    )
+    assert code == 200
+    bundle_data = json.loads(skills_post)
+    assert bundle_data["skill_count"] >= 1
+    assert "SKILL.md" in bundle_data["index_markdown"]
+
+    code, skills_zip = asyncio.run(asgi_req("GET", "/api/transcripts/web-ui-sample/skills/download"))
+    assert code == 200
+    assert skills_zip[:2] == b"PK"
+
+
+def test_deterministic_topic_skill_extraction(tmp_path: Path) -> None:
+    meta = VideoMetadata(
+        source="https://youtu.be/demo",
+        title="B2B Outbound & Inference Systems",
+        is_url=True,
+        channel="Test Channel",
+        duration_seconds=360.0,
+    )
+    segments = [
+        TranscriptSegment(0.0, 20.0, "First, let's talk about deliverability and warm-up domains. Always buy .com domains on Porkbun and warm up your Microsoft inboxes for 5 days before sending. Never send from your primary brand domain or you will land in spam."),
+        TranscriptSegment(22.0, 45.0, "Make sure you verify every lead list with Cheap Verifier so your bounce rate stays under 1%. Run Mail Tester every week and drop any domain that scores below 10 out of 10. Keep spintax enabled on Instantly."),
+        TranscriptSegment(60.0, 90.0, "Now let's talk about continuous batching and KV cache memory management in LLM inference engines like vLLM and SGLang. Prefill is compute bound while decode is GPU memory bandwidth bound, so separate them with prefill-decode disaggregation."),
+        TranscriptSegment(95.0, 130.0, "Use PagedAttention to avoid GPU memory fragmentation across shared prefixes in multi-turn conversations. Route queries with prefix-aware routing so requests hit replicas with warm KV caches and save 50% compute."),
+    ]
+    res = TranscriptResult(metadata=meta, segments=segments, method="faster-whisper", language="en")
+
+    bundle_a = extract_skills(res, max_skills=4, min_words_per_skill=40)
+    bundle_b = extract_skills(res, max_skills=4, min_words_per_skill=40)
+    assert bundle_a.to_dict() == bundle_b.to_dict()  # 100% deterministic
+    assert bundle_a.skill_count >= 2
+    assert all("---\nname:" in sk.markdown for sk in bundle_a.skills)
+
+    written = write_skill_bundle(bundle_a, tmp_path / "skills")
+    assert (tmp_path / "skills" / "INDEX.md").exists()
+    assert (tmp_path / "skills" / "skills.json").exists()
+    assert len(written) == bundle_a.skill_count + 2
+
+    archive = build_skill_bundle_zip(bundle_a)
+    assert archive[:2] == b"PK"

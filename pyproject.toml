@@ -52,6 +52,7 @@ Issues = "https://github.com/Josefusan/video-transcriber/issues"
 
 [project.scripts]
 transcribe = "video_transcriber.cli:main"
+transcribe-skills = "video_transcriber.cli:skills_main"
 video-transcriber-mcp = "video_transcriber.mcp_server:main"
 video-transcriber-ui = "video_transcriber.web:main"
 

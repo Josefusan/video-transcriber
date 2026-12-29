@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -141,7 +142,7 @@ def get_video_metadata(source: str) -> VideoMetadata:
     )
 
 
-def prepare_audio(source: str, work_dir: Path) -> Path:
+def prepare_audio(source: str, work_dir: Path, *, copy_local: bool = False) -> Path:
     """Download or locate audio suitable for Whisper transcription without redundant transcoding."""
     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -168,4 +169,10 @@ def prepare_audio(source: str, work_dir: Path) -> Path:
     local_path = Path(source).expanduser().resolve()
     if not local_path.exists():
         raise FileNotFoundError(f"Local file not found: {local_path}")
+    if copy_local:
+        ext = local_path.suffix.lower() or ".bin"
+        dest = work_dir / f"audio{ext}"
+        if local_path != dest.resolve():
+            shutil.copy2(local_path, dest)
+        return dest
     return local_path

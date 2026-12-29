@@ -7,10 +7,11 @@ import tempfile
 from pathlib import Path
 
 from .formatters import write_outputs
+from .skills import extract_skills, load_transcript_result, write_skill_bundle
 from .sources import slugify
 from .transcribers import transcribe_video
 
-ALL_FORMATS = ("md", "txt", "srt", "json")
+ALL_FORMATS = ("md", "txt", "srt", "vtt", "json")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,8 +60,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-f",
         "--formats",
-        default="md,txt,srt,json",
-        help="Comma-separated output formats from: md, txt, srt, json. Default: md,txt,srt,json.",
+        default="md,txt,srt,vtt,json",
+        help="Comma-separated output formats from: md, txt, srt, vtt, json. Default: md,txt,srt,vtt,json.",
+    )
+    parser.add_argument(
+        "--prompt",
+        default=None,
+        help="Optional initial prompt / custom vocabulary (names, acronyms, jargon) to guide Whisper.",
     )
     parser.add_argument(
         "--device",
@@ -88,6 +94,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--keep-audio",
         action="store_true",
         help="Save downloaded/extracted audio inside the output directory when using Whisper.",
+    )
+    parser.add_argument(
+        "--skills",
+        action="store_true",
+        help="Also deterministically parse the transcript into topic-based Agent SKILL.md folders.",
+    )
+    parser.add_argument(
+        "--max-skills",
+        type=int,
+        default=8,
+        help="Maximum number of topic skills to extract when --skills is set. Default: 8.",
     )
     parser.add_argument(
         "-q",
@@ -129,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
             compute_type=args.compute_type,
             beam_size=args.beam_size,
             batch_size=args.batch_size,
+            initial_prompt=args.prompt,
             keep_audio_dir=keep_audio_dir,
             log=log,
         )
@@ -143,6 +161,13 @@ def main(argv: list[str] | None = None) -> int:
 
         written = write_outputs(result, out_dir, formats)
 
+        if args.skills:
+            bundle = extract_skills(result, max_skills=args.max_skills)
+            skill_files = write_skill_bundle(bundle, out_dir / "skills")
+            log(f"\nExtracted {bundle.skill_count} topic skills into {out_dir / 'skills'}:")
+            for rel_name in skill_files:
+                log(f"  [skill] {rel_name}")
+
         if staged_audio_dir and staged_audio_dir.exists():
             for audio_file in staged_audio_dir.iterdir():
                 shutil.move(str(audio_file), str(out_dir / audio_file.name))
@@ -155,6 +180,58 @@ def main(argv: list[str] | None = None) -> int:
         log(f"  [{fmt}] {path}")
 
     print(str(written.get("md") or next(iter(written.values()))))
+    return 0
+
+
+def skills_main(argv: list[str] | None = None) -> int:
+    """Standalone CLI to deterministically parse any saved transcript into topic skills."""
+    parser = argparse.ArgumentParser(
+        prog="transcribe-skills",
+        description="Deterministically parse a video transcript into modular topic-based SKILL.md files.",
+    )
+    parser.add_argument(
+        "transcript",
+        type=Path,
+        help="Path to a transcript directory (containing transcript.json) or a transcript.json file.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Output directory for generated skills. Defaults to <transcript-dir>/skills/.",
+    )
+    parser.add_argument(
+        "--max-skills",
+        type=int,
+        default=8,
+        help="Maximum number of topic skills to extract. Default: 8.",
+    )
+    parser.add_argument(
+        "--min-words",
+        type=int,
+        default=110,
+        help="Minimum word count per topic skill. Default: 110.",
+    )
+    args = parser.parse_args(argv)
+
+    result = load_transcript_result(args.transcript)
+    bundle = extract_skills(
+        result,
+        max_skills=args.max_skills,
+        min_words_per_skill=args.min_words,
+    )
+    base = args.transcript.expanduser().resolve()
+    out_dir = (
+        args.output_dir.expanduser().resolve()
+        if args.output_dir
+        else ((base if base.is_dir() else base.parent) / "skills")
+    )
+    written = write_skill_bundle(bundle, out_dir)
+    print(f"Extracted {bundle.skill_count} topic skills -> {out_dir}", file=sys.stderr)
+    for sk in bundle.skills:
+        print(f"  - [{sk.start_formatted}-{sk.end_formatted}] {sk.title} ({sk.slug}/SKILL.md)", file=sys.stderr)
+    print(str(written["INDEX.md"]))
     return 0
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -35,12 +36,40 @@ from .formatters import (
     write_outputs,
 )
 from .models import TranscriptSegment
+from .skills import (
+    build_skill_bundle_zip,
+    extract_skills,
+    load_transcript_result,
+    write_skill_bundle,
+)
 from .sources import get_video_metadata, slugify
 from .transcribers import TranscriptionCancelled, detect_best_device, transcribe_video
+
+try:
+    from .formatters import render_vtt
+except ImportError:  # pragma: no cover - fallback if formatters lacks render_vtt
+
+    def render_vtt(result: Any) -> str:
+        return "WEBVTT\n"
+
 
 _STATIC_DIR = Path(__file__).parent / "static"
 _SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 _PROGRESS_RE = re.compile(r"Whisper progress:\s*(\d+)%")
+_ALL_FORMATS = ("md", "txt", "srt", "vtt", "json")
+_SUPPORTED_FORMATS = set(_ALL_FORMATS)
+_AUDIO_EXTENSIONS = (".m4a", ".mp3", ".webm", ".wav", ".ogg", ".opus", ".mp4", ".flac", ".aac")
+_AUDIO_MIME_FALLBACKS = {
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".webm": "audio/webm",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".mp4": "video/mp4",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+}
 
 
 @dataclass
@@ -101,6 +130,37 @@ def _safe_transcript_dir(base_dir: Path, slug: str) -> Path | None:
     return target
 
 
+def _find_audio_file(folder: Path) -> Path | None:
+    if not folder.is_dir():
+        return None
+    for ext in _AUDIO_EXTENSIONS:
+        candidate = folder / f"audio{ext}"
+        if candidate.is_file():
+            return candidate
+    for entry in folder.iterdir():
+        if entry.is_file() and entry.stem == "audio" and entry.suffix.lower() in _AUDIO_EXTENSIONS:
+            return entry
+    return None
+
+
+def _extract_glimpse(text: str, pattern: re.Pattern[str]) -> tuple[str, str, str] | None:
+    clean = re.sub(r"\s+", " ", text).strip()
+    match_obj = pattern.search(clean)
+    if match_obj is None:
+        return None
+    idx, end = match_obj.start(), match_obj.end()
+    before_start = max(0, idx - 35)
+    after_end = min(len(clean), end + 65)
+    before = clean[before_start:idx]
+    matched = clean[idx:end]
+    after = clean[end:after_end]
+    if before_start > 0:
+        before = "…" + before.lstrip()
+    if after_end < len(clean):
+        after = after.rstrip() + "…"
+    return before, matched, after
+
+
 def _list_saved_transcripts(transcripts_dir: Path) -> list[dict[str, Any]]:
     if not transcripts_dir.exists():
         return []
@@ -117,10 +177,11 @@ def _list_saved_transcripts(transcripts_dir: Path) -> list[dict[str, Any]]:
 
         formats = [
             fmt
-            for fmt in ("md", "txt", "srt", "json")
+            for fmt in _ALL_FORMATS
             if (entry / f"transcript.{fmt}").exists()
         ]
         mtime = entry.stat().st_mtime
+        has_audio = bool(_find_audio_file(entry))
 
         if json_path.exists():
             try:
@@ -146,6 +207,7 @@ def _list_saved_transcripts(transcripts_dir: Path) -> list[dict[str, Any]]:
                         "segment_count": data.get("segment_count", len(segments)),
                         "word_count": len(full_text.split()),
                         "formats": formats,
+                        "has_audio": has_audio,
                         "updated_at": mtime,
                     }
                 )
@@ -169,11 +231,114 @@ def _list_saved_transcripts(transcripts_dir: Path) -> list[dict[str, Any]]:
                 "segment_count": 0,
                 "word_count": len(text.split()),
                 "formats": formats,
+                "has_audio": has_audio,
                 "updated_at": mtime,
             }
         )
 
     return items
+
+
+def _search_transcripts(
+    transcripts_dir: Path,
+    query: str,
+    *,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    cleaned_query = query.strip()
+    if not cleaned_query or not transcripts_dir.exists():
+        return []
+
+    pattern = re.compile(re.escape(cleaned_query), re.IGNORECASE)
+    ranked: list[tuple[bool, int, float, dict[str, Any]]] = []
+
+    for entry in transcripts_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        json_path = entry / "transcript.json"
+        md_path = entry / "transcript.md"
+        txt_path = entry / "transcript.txt"
+        if not (json_path.exists() or md_path.exists() or txt_path.exists()):
+            continue
+
+        mtime = entry.stat().st_mtime
+        title = entry.name
+        channel = ""
+        segments: list[dict[str, Any]] = []
+
+        if json_path.exists():
+            try:
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+                meta = data.get("metadata") or {}
+                title = str(meta.get("title") or entry.name)
+                channel = str(meta.get("channel") or "")
+                raw_segments = data.get("segments")
+                if isinstance(raw_segments, list):
+                    segments = raw_segments
+            except Exception:
+                pass
+
+        title_hits = len(pattern.findall(title))
+        channel_hits = len(pattern.findall(channel)) if channel else 0
+        body_hits = 0
+        first_ts: str | None = None
+        first_start: float | None = None
+        glimpse: tuple[str, str, str] | None = None
+
+        if segments:
+            for seg in segments:
+                seg_text = str(seg.get("text") or "")
+                hits = len(pattern.findall(seg_text))
+                if hits > 0:
+                    body_hits += hits
+                    if glimpse is None:
+                        glimpse = _extract_glimpse(seg_text, pattern)
+                        raw_start = seg.get("start")
+                        if raw_start is not None:
+                            try:
+                                first_start = float(raw_start)
+                                first_ts = format_timestamp(first_start)
+                            except (TypeError, ValueError):
+                                first_start = None
+                                first_ts = None
+
+        if body_hits == 0:
+            fallback_path = txt_path if txt_path.exists() else (md_path if md_path.exists() else None)
+            if fallback_path is not None:
+                try:
+                    raw_text = fallback_path.read_text(encoding="utf-8")
+                    body_hits = len(pattern.findall(raw_text))
+                    if body_hits > 0 and glimpse is None:
+                        glimpse = _extract_glimpse(raw_text, pattern)
+                except Exception:
+                    pass
+
+        hit_count = title_hits + channel_hits + body_hits
+        if hit_count == 0:
+            continue
+
+        if glimpse is None:
+            if title_hits > 0:
+                glimpse = _extract_glimpse(title, pattern)
+            elif channel_hits > 0:
+                glimpse = _extract_glimpse(channel, pattern)
+
+        before, matched, after = glimpse if glimpse is not None else ("", cleaned_query, "")
+        item = {
+            "slug": entry.name,
+            "title": title,
+            "updated_at": mtime,
+            "hit_count": hit_count,
+            "ts": first_ts,
+            "start": first_start,
+            "before": before,
+            "match": matched,
+            "after": after,
+        }
+        ranked.append((title_hits > 0, hit_count, mtime, item))
+
+    ranked.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+    return [row[3] for row in ranked[:limit]]
 
 
 def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] | None:
@@ -185,8 +350,9 @@ def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] |
     md_path = target / "transcript.md"
     txt_path = target / "transcript.txt"
     srt_path = target / "transcript.srt"
+    vtt_path = target / "transcript.vtt"
 
-    if not any(p.exists() for p in (json_path, md_path, txt_path, srt_path)):
+    if not any(p.exists() for p in (json_path, md_path, txt_path, srt_path, vtt_path)):
         return None
 
     data: dict[str, Any] = {}
@@ -204,8 +370,10 @@ def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] |
     md_content = md_path.read_text(encoding="utf-8") if md_path.exists() else ""
     txt_content = txt_path.read_text(encoding="utf-8") if txt_path.exists() else ""
     srt_content = srt_path.read_text(encoding="utf-8") if srt_path.exists() else ""
+    vtt_content = vtt_path.read_text(encoding="utf-8") if vtt_path.exists() else ""
     json_content = json_path.read_text(encoding="utf-8") if json_path.exists() else "{}"
 
+    audio_path = _find_audio_file(target)
     word_count = len((txt_content or " ".join(s.get("text", "") for s in segments)).split())
     return {
         "slug": slug,
@@ -216,15 +384,18 @@ def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] |
         "segment_count": data.get("segment_count", len(segments)),
         "word_count": word_count,
         "segments": segments,
+        "has_audio": bool(audio_path),
+        "audio_url": f"/api/transcripts/{slug}/audio" if audio_path else None,
         "formats": {
             "md": md_content,
             "txt": txt_content,
             "srt": srt_content,
+            "vtt": vtt_content,
             "json": json_content,
         },
         "available_formats": [
             fmt
-            for fmt in ("md", "txt", "srt", "json")
+            for fmt in _ALL_FORMATS
             if (target / f"transcript.{fmt}").exists()
         ],
     }
@@ -262,13 +433,13 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
     base_dir = (transcripts_dir or (Path.cwd() / "transcripts")).expanduser().resolve()
     jobs: dict[str, JobState] = {}
     jobs_lock = threading.Lock()
-    best_device, best_compute = detect_best_device()
 
     async def index(_request: Request) -> Response:
         html_path = _STATIC_DIR / "index.html"
         return HTMLResponse(html_path.read_text(encoding="utf-8"))
 
     async def health(_request: Request) -> JSONResponse:
+        best_device, best_compute = detect_best_device()
         return JSONResponse(
             {
                 "status": "ok",
@@ -279,6 +450,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         )
 
     async def capabilities(_request: Request) -> JSONResponse:
+        best_device, best_compute = detect_best_device()
         return JSONResponse(
             {
                 "device": best_device,
@@ -288,6 +460,11 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                 "models": ["tiny", "base", "small", "turbo", "distil-large-v3", "medium", "large-v3"],
             }
         )
+
+    async def search_transcripts(request: Request) -> JSONResponse:
+        q = (request.query_params.get("q") or "").strip()
+        results = _search_transcripts(base_dir, q, limit=50) if q else []
+        return JSONResponse({"query": q, "results": results})
 
     async def list_transcripts(_request: Request) -> JSONResponse:
         return JSONResponse({"items": _list_saved_transcripts(base_dir)})
@@ -299,10 +476,99 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             return JSONResponse({"error": "Transcript not found"}, status_code=404)
         return JSONResponse(item)
 
+    async def rename_transcript(request: Request) -> JSONResponse:
+        slug = request.path_params["slug"]
+        target = _safe_transcript_dir(base_dir, slug)
+        if target is None or not target.is_dir():
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+
+        json_path = target / "transcript.json"
+        md_path = target / "transcript.md"
+        if not any((target / f"transcript.{fmt}").exists() for fmt in _ALL_FORMATS):
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+
+        if not isinstance(body, dict) or not isinstance(body.get("title"), str):
+            return JSONResponse({"error": "Title must be a non-empty string."}, status_code=400)
+
+        new_title = re.sub(r"[\r\n]+", " ", body["title"]).strip()
+        if not new_title:
+            return JSONResponse({"error": "Title cannot be empty."}, status_code=400)
+        if len(new_title) > 200:
+            return JSONResponse({"error": "Title must be 200 characters or fewer."}, status_code=400)
+
+        old_title: str | None = None
+
+        if json_path.exists():
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            meta = data.get("metadata")
+            if not isinstance(meta, dict):
+                meta = {}
+                data["metadata"] = meta
+            if meta.get("title"):
+                old_title = str(meta["title"])
+            meta["title"] = new_title
+            json_path.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+        if md_path.exists():
+            md_text = md_path.read_text(encoding="utf-8")
+            lines = md_text.splitlines(keepends=True)
+            replaced = False
+            for idx, line in enumerate(lines):
+                stripped = line.lstrip()
+                if not stripped:
+                    continue
+                if stripped.startswith("# "):
+                    if old_title is None:
+                        old_title = stripped[2:].strip()
+                    eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                    lines[idx] = f"# {new_title}{eol}"
+                    replaced = True
+                break
+            if replaced:
+                md_path.write_text("".join(lines), encoding="utf-8")
+            else:
+                md_path.write_text(f"# {new_title}\n\n{md_text}", encoding="utf-8")
+
+        if old_title is None:
+            old_title = slug
+
+        return JSONResponse(
+            {
+                "slug": slug,
+                "title": new_title,
+                "previous_title": old_title,
+            }
+        )
+
+    async def stream_audio(request: Request) -> Response:
+        slug = request.path_params["slug"]
+        target = _safe_transcript_dir(base_dir, slug)
+        if target is None:
+            return JSONResponse({"error": "Invalid transcript slug"}, status_code=400)
+        if not target.is_dir():
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+        audio_path = _find_audio_file(target)
+        if audio_path is None:
+            return JSONResponse({"error": "Audio file not found"}, status_code=404)
+        guessed, _ = mimetypes.guess_type(str(audio_path))
+        media_type = guessed or _AUDIO_MIME_FALLBACKS.get(
+            audio_path.suffix.lower(),
+            "application/octet-stream",
+        )
+        return FileResponse(audio_path, media_type=media_type)
+
     async def download_transcript(request: Request) -> Response:
         slug = request.path_params["slug"]
         fmt = request.path_params["fmt"].lower()
-        if fmt not in {"md", "txt", "srt", "json"}:
+        if fmt not in _SUPPORTED_FORMATS:
             return JSONResponse({"error": "Unsupported format"}, status_code=400)
         target = _safe_transcript_dir(base_dir, slug)
         if target is None:
@@ -323,6 +589,98 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             return JSONResponse({"error": "Transcript not found"}, status_code=404)
         shutil.rmtree(target)
         return JSONResponse({"deleted": slug})
+
+    async def get_transcript_skills(request: Request) -> JSONResponse:
+        slug = request.path_params["slug"]
+        target = _safe_transcript_dir(base_dir, slug)
+        if target is None or not target.is_dir():
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+
+        manifest_path = target / "skills" / "skills.json"
+        if manifest_path.exists():
+            try:
+                return JSONResponse(json.loads(manifest_path.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+
+        if request.query_params.get("generate", "").lower() in {"1", "true", "yes"}:
+            try:
+                max_skills = int(request.query_params.get("max_skills") or 8)
+                min_words = int(request.query_params.get("min_words") or 110)
+            except ValueError:
+                return JSONResponse({"error": "Invalid max_skills or min_words"}, status_code=400)
+            try:
+                res = load_transcript_result(target)
+                bundle = await asyncio.to_thread(
+                    extract_skills,
+                    res,
+                    max_skills=max_skills,
+                    min_words_per_skill=min_words,
+                )
+                write_skill_bundle(bundle, target / "skills")
+                return JSONResponse(bundle.to_dict())
+            except Exception as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+
+        return JSONResponse({"skill_count": 0, "skills": [], "index_markdown": ""})
+
+    async def generate_transcript_skills(request: Request) -> JSONResponse:
+        slug = request.path_params["slug"]
+        target = _safe_transcript_dir(base_dir, slug)
+        if target is None or not target.is_dir():
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+
+        max_skills = 8
+        min_words = 110
+        try:
+            raw_body = await request.body()
+            if raw_body:
+                body = json.loads(raw_body)
+                if "max_skills" in body:
+                    max_skills = int(body["max_skills"])
+                if "min_words_per_skill" in body:
+                    min_words = int(body["min_words_per_skill"])
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+
+        try:
+            res = load_transcript_result(target)
+            bundle = await asyncio.to_thread(
+                extract_skills,
+                res,
+                max_skills=max(1, min(max_skills, 15)),
+                min_words_per_skill=max(30, min_words),
+            )
+            write_skill_bundle(bundle, target / "skills")
+            return JSONResponse(bundle.to_dict())
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def download_transcript_skills(request: Request) -> Response:
+        slug = request.path_params["slug"]
+        target = _safe_transcript_dir(base_dir, slug)
+        if target is None or not target.is_dir():
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+
+        try:
+            res = load_transcript_result(target)
+            manifest_path = target / "skills" / "skills.json"
+            max_skills = 8
+            if manifest_path.exists():
+                existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+                max_skills = max(1, int(existing.get("skill_count") or 8))
+            bundle = await asyncio.to_thread(extract_skills, res, max_skills=max_skills)
+            archive = build_skill_bundle_zip(bundle)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+        return Response(
+            content=archive,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{slug}-skills.zip"',
+            },
+        )
 
     async def inspect_source(request: Request) -> JSONResponse:
         body = await request.json()
@@ -351,6 +709,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         allow_auto_captions: bool,
         device: str,
         batch_size: int,
+        initial_prompt: str | None = None,
         cleanup_dir: Path | None = None,
         override_title: str | None = None,
     ) -> None:
@@ -358,6 +717,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         job.stage = "Starting"
         job.progress = 4
         job.publish("state", job.snapshot())
+        audio_staging_dir = Path(tempfile.mkdtemp(prefix="vt-keep-audio-"))
 
         def on_log(msg: str) -> None:
             job.logs.append(msg)
@@ -412,6 +772,8 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                 allow_auto_captions=allow_auto_captions,
                 device=device,
                 batch_size=batch_size,
+                initial_prompt=initial_prompt,
+                keep_audio_dir=audio_staging_dir,
                 log=on_log,
                 on_progress=on_progress,
                 on_segment=on_segment,
@@ -425,7 +787,16 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             vid_suffix = f"-{vid}" if vid and slugify(vid) != slug else ""
             folder_name = f"{slug}{vid_suffix}"
             out_dir = base_dir / folder_name
-            write_outputs(result, out_dir, ["md", "txt", "srt", "json"])
+            write_outputs(result, out_dir, list(_ALL_FORMATS))
+
+            staged_audio = _find_audio_file(audio_staging_dir)
+            if staged_audio is not None:
+                old_audio = _find_audio_file(out_dir)
+                if old_audio is not None and old_audio.name != staged_audio.name:
+                    old_audio.unlink(missing_ok=True)
+                shutil.move(str(staged_audio), str(out_dir / staged_audio.name))
+
+            saved_audio = _find_audio_file(out_dir)
 
             job.slug = folder_name
             job.status = "completed"
@@ -454,13 +825,16 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                         "segment_count": len(result.segments),
                         "word_count": len(result.full_text.split()),
                         "segments": [s.to_dict() for s in result.segments],
+                        "has_audio": bool(saved_audio),
+                        "audio_url": f"/api/transcripts/{folder_name}/audio" if saved_audio else None,
                         "formats": {
                             "md": render_markdown(result),
                             "txt": render_text(result),
                             "srt": render_srt(result),
+                            "vtt": render_vtt(result),
                             "json": render_json(result),
                         },
-                        "available_formats": ["md", "txt", "srt", "json"],
+                        "available_formats": list(_ALL_FORMATS),
                     },
                 },
             )
@@ -478,6 +852,8 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             job.logs.append(f"Error: {exc}")
             job.publish("error", job.snapshot())
         finally:
+            if audio_staging_dir.exists():
+                shutil.rmtree(audio_staging_dir, ignore_errors=True)
             if cleanup_dir and cleanup_dir.exists():
                 shutil.rmtree(cleanup_dir, ignore_errors=True)
 
@@ -513,6 +889,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             allow_auto_captions = str(form.get("allow_auto_captions", "true")).lower() != "false"
             device = str(form.get("device") or "auto")
             batch_size = int(form.get("batch_size") or 8)
+            initial_prompt = str(form.get("initial_prompt") or "").strip() or None
         else:
             body = await request.json()
             source = str(body.get("source") or "").strip()
@@ -528,6 +905,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             allow_auto_captions = bool(body.get("allow_auto_captions", True))
             device = str(body.get("device") or "auto")
             batch_size = int(body.get("batch_size") or 8)
+            initial_prompt = str(body.get("initial_prompt") or "").strip() or None
 
         if mode not in {"auto", "captions", "whisper"}:
             if cleanup_dir:
@@ -549,6 +927,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                 "allow_auto_captions": allow_auto_captions,
                 "device": device,
                 "batch_size": max(1, min(batch_size, 32)),
+                "initial_prompt": initial_prompt,
                 "cleanup_dir": cleanup_dir,
                 "override_title": override_title,
             },
@@ -629,10 +1008,16 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         Route("/", index, methods=["GET"]),
         Route("/api/health", health, methods=["GET"]),
         Route("/api/capabilities", capabilities, methods=["GET"]),
+        Route("/api/search", search_transcripts, methods=["GET"]),
         Route("/api/transcripts", list_transcripts, methods=["GET"]),
         Route("/api/transcripts/{slug}", get_transcript, methods=["GET"]),
+        Route("/api/transcripts/{slug}", rename_transcript, methods=["PATCH"]),
         Route("/api/transcripts/{slug}", delete_transcript, methods=["DELETE"]),
+        Route("/api/transcripts/{slug}/audio", stream_audio, methods=["GET"]),
         Route("/api/transcripts/{slug}/download/{fmt}", download_transcript, methods=["GET"]),
+        Route("/api/transcripts/{slug}/skills", get_transcript_skills, methods=["GET"]),
+        Route("/api/transcripts/{slug}/skills", generate_transcript_skills, methods=["POST"]),
+        Route("/api/transcripts/{slug}/skills/download", download_transcript_skills, methods=["GET"]),
         Route("/api/inspect", inspect_source, methods=["POST"]),
         Route("/api/jobs", create_job, methods=["POST"]),
         Route("/api/jobs/{job_id}", get_job, methods=["GET"]),

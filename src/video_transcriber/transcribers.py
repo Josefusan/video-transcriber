@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import concurrent.futures
+import gc
 import html
+import inspect
+import math
 import os
 import re
+import selectors
 import shutil
 import subprocess
 import sys
@@ -34,11 +39,150 @@ class TranscriptionCancelled(RuntimeError):
     """Raised when a transcription job is cancelled by the caller."""
 
 
-# Keep the most recently loaded Faster-Whisper model warm in memory so repeat
-# runs skip multi-second disk/GPU weight loading.
-_MODEL_CACHE_LOCK = threading.Lock()
-_MODEL_CACHE_KEY: tuple[str, str, str] | None = None
-_MODEL_CACHE_INSTANCE: Any = None
+_WHISPER_PHANTOM_PHRASES = {
+    "amara.org",
+    "bye",
+    "bye bye",
+    "goodbye",
+    "like and subscribe",
+    "mbc news",
+    "please subscribe",
+    "subscribe",
+    "subtitles by the amara.org community",
+    "thank you",
+    "thank you for listening",
+    "thank you for watching",
+    "thanks for listening",
+    "thanks for watching",
+    "you",
+}
+
+
+def _detect_cpu_threads() -> int:
+    """Return optimal CPU thread count (P-cores only on Apple Silicon macOS)."""
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=2.0,
+            )
+            p_cores = int(proc.stdout.strip())
+            if p_cores > 0:
+                return p_cores
+        except Exception:
+            pass
+    return max(1, os.cpu_count() or 4)
+
+
+class ModelCache:
+    """Thread-safe single-entry model cache with idle eviction (Vein-style linger)."""
+
+    def __init__(self, idle_ttl_seconds: float = 300.0) -> None:
+        self._idle_ttl_seconds = idle_ttl_seconds
+        self._lock = threading.Lock()
+        self._key: tuple[str, str, str] | None = None
+        self._model: Any = None
+        self._timer: threading.Timer | None = None
+        self._generation = 0
+
+    @property
+    def idle_ttl_seconds(self) -> float:
+        return self._idle_ttl_seconds
+
+    @property
+    def current_key(self) -> tuple[str, str, str] | None:
+        with self._lock:
+            return self._key
+
+    @property
+    def is_loaded(self) -> bool:
+        with self._lock:
+            return self._model is not None
+
+    def _arm_timer_locked(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._model is None or self._idle_ttl_seconds <= 0:
+            return
+        expected_gen = self._generation
+        timer = threading.Timer(
+            self._idle_ttl_seconds,
+            self._evict_if_idle,
+            args=(expected_gen,),
+        )
+        timer.daemon = True
+        timer.start()
+        self._timer = timer
+
+    def _evict_if_idle(self, expected_gen: int) -> None:
+        old_model = None
+        with self._lock:
+            if self._generation != expected_gen:
+                return
+            old_model = self._model
+            self._key = None
+            self._model = None
+            self._timer = None
+        if old_model is not None:
+            del old_model
+            gc.collect()
+
+    def get(self, key: tuple[str, str, str]) -> Any | None:
+        with self._lock:
+            if self._key == key and self._model is not None:
+                self._generation += 1
+                self._arm_timer_locked()
+                return self._model
+            return None
+
+    def set(self, key: tuple[str, str, str], model: Any) -> None:
+        old_model = None
+        with self._lock:
+            if self._model is not None and self._model is not model:
+                old_model = self._model
+            self._key = key
+            self._model = model
+            self._generation += 1
+            self._arm_timer_locked()
+        if old_model is not None:
+            del old_model
+            gc.collect()
+
+    def touch(self) -> None:
+        with self._lock:
+            if self._model is not None:
+                self._generation += 1
+                self._arm_timer_locked()
+
+    def clear(self) -> bool:
+        old_model = None
+        with self._lock:
+            self._generation += 1
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            old_model = self._model
+            self._key = None
+            self._model = None
+        if old_model is not None:
+            del old_model
+            gc.collect()
+            return True
+        return False
+
+
+# Keep the most recently loaded Faster-Whisper model warm in memory for 5 minutes
+# so repeat runs skip multi-second weight loading while idle memory is reclaimed.
+_MODEL_CACHE = ModelCache(idle_ttl_seconds=300.0)
+
+
+def clear_model_cache() -> bool:
+    """Evict any cached Faster-Whisper model weights and collect garbage."""
+    return _MODEL_CACHE.clear()
 
 
 def detect_best_device() -> tuple[str, str]:
@@ -94,18 +238,17 @@ def _get_whisper_model(
     *,
     log: LogFn | None = None,
 ) -> tuple[Any, str, str]:
-    global _MODEL_CACHE_KEY, _MODEL_CACHE_INSTANCE
     from faster_whisper import WhisperModel
 
     resolved_device, resolved_compute = _resolve_device_and_compute(device, compute_type)
-    cpu_threads = max(1, os.cpu_count() or 4)
+    cpu_threads = _detect_cpu_threads()
     key = (model_size, resolved_device, resolved_compute)
 
-    with _MODEL_CACHE_LOCK:
-        if _MODEL_CACHE_KEY == key and _MODEL_CACHE_INSTANCE is not None:
-            if log:
-                log(f"Using cached Faster-Whisper model '{model_size}' ({resolved_device}/{resolved_compute}).")
-            return _MODEL_CACHE_INSTANCE, resolved_device, resolved_compute
+    cached = _MODEL_CACHE.get(key)
+    if cached is not None:
+        if log:
+            log(f"Using cached Faster-Whisper model '{model_size}' ({resolved_device}/{resolved_compute}).")
+        return cached, resolved_device, resolved_compute
 
     if log:
         log(f"Loading Faster-Whisper model '{model_size}' ({resolved_device}/{resolved_compute})...")
@@ -123,6 +266,9 @@ def _get_whisper_model(
                 log(f"Hardware device '{resolved_device}' unavailable ({exc}); falling back to cpu/int8.")
             resolved_device, resolved_compute = "cpu", "int8"
             key = (model_size, resolved_device, resolved_compute)
+            cached_fallback = _MODEL_CACHE.get(key)
+            if cached_fallback is not None:
+                return cached_fallback, resolved_device, resolved_compute
             model = WhisperModel(
                 model_size,
                 device=resolved_device,
@@ -132,10 +278,7 @@ def _get_whisper_model(
         else:
             raise
 
-    with _MODEL_CACHE_LOCK:
-        _MODEL_CACHE_KEY = key
-        _MODEL_CACHE_INSTANCE = model
-
+    _MODEL_CACHE.set(key, model)
     return model, resolved_device, resolved_compute
 
 
@@ -288,30 +431,207 @@ def fetch_ytdlp_subtitles(
     return segments, "yt-dlp-subtitles", lang
 
 
-def _decode_audio_ffmpeg(audio_path: Path, sample_rate: int = 16000) -> np.ndarray:
-    """Decode any audio/video file to a 16kHz mono float32 numpy array via ffmpeg."""
-    proc = subprocess.run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-threads",
-            "0",
-            "-i",
-            str(audio_path),
-            "-f",
-            "f32le",
-            "-acodec",
-            "pcm_f32le",
-            "-ac",
-            "1",
-            "-ar",
-            str(sample_rate),
-            "-",
-        ],
-        capture_output=True,
-        check=True,
-    )
-    return np.frombuffer(proc.stdout, dtype=np.float32)
+def _terminate_process(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
+def _decode_audio_ffmpeg(
+    audio_path: Path,
+    sample_rate: int = 16000,
+    cancel_event: threading.Event | None = None,
+) -> np.ndarray:
+    """Decode any audio/video file to a 16kHz mono float32 numpy array via cancelable ffmpeg."""
+    if cancel_event and cancel_event.is_set():
+        raise TranscriptionCancelled("Transcription cancelled.")
+
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-threads",
+        "0",
+        "-i",
+        str(audio_path),
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+
+    try:
+        use_selector = False
+        if proc.stdout is not None and proc.stderr is not None:
+            try:
+                out_fd = proc.stdout.fileno()
+                err_fd = proc.stderr.fileno()
+                use_selector = isinstance(out_fd, int) and isinstance(err_fd, int)
+            except Exception:
+                use_selector = False
+
+        if use_selector and proc.stdout is not None and proc.stderr is not None:
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+                sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+                while sel.get_map():
+                    if cancel_event and cancel_event.is_set():
+                        _terminate_process(proc)
+                        raise TranscriptionCancelled("Transcription cancelled.")
+                    for key, _mask in sel.select(timeout=0.1):
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            sel.unregister(key.fileobj)
+                        elif key.data == "stdout":
+                            stdout_chunks.append(chunk)
+                        else:
+                            stderr_chunks.append(chunk)
+            finally:
+                sel.close()
+        else:
+            if proc.stdout is not None:
+                while True:
+                    if cancel_event and cancel_event.is_set():
+                        _terminate_process(proc)
+                        raise TranscriptionCancelled("Transcription cancelled.")
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    stdout_chunks.append(chunk)
+            if proc.stderr is not None:
+                err_data = proc.stderr.read()
+                if err_data:
+                    stderr_chunks.append(err_data)
+
+        while proc.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                _terminate_process(proc)
+                raise TranscriptionCancelled("Transcription cancelled.")
+            time.sleep(0.05)
+
+        if cancel_event and cancel_event.is_set():
+            raise TranscriptionCancelled("Transcription cancelled.")
+
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(
+                proc.returncode,
+                cmd,
+                output=b"".join(stdout_chunks),
+                stderr=b"".join(stderr_chunks),
+            )
+    except TranscriptionCancelled:
+        _terminate_process(proc)
+        raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    raw = b"".join(stdout_chunks)
+    usable = len(raw) - (len(raw) % 4)
+    if usable <= 0:
+        return np.empty(0, dtype=np.float32)
+    return np.frombuffer(raw[:usable], dtype=np.float32)
+
+
+def _filter_supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Filter keyword arguments to those accepted by fn's signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _filter_quiet_hallucinations(
+    audio: np.ndarray,
+    segments: list[TranscriptSegment],
+    sample_rate: int = 16000,
+) -> list[TranscriptSegment]:
+    """Drop isolated Whisper hallucination segments that sit on quiet/silent audio."""
+    if not segments or audio.size == 0:
+        return list(segments)
+
+    frame_len = max(1, int(sample_rate * 0.05))
+    n_frames = len(audio) // frame_len
+    if n_frames == 0:
+        if audio.size < 2:
+            return list(segments)
+        frames = audio.astype(np.float64, copy=False).reshape(1, -1)
+        n_frames = 1
+        frame_len = audio.size
+    else:
+        frames = audio[: n_frames * frame_len].reshape(n_frames, frame_len).astype(
+            np.float64, copy=False
+        )
+
+    diffs = np.diff(frames, axis=1)
+    height = np.mean(diffs * diffs, axis=1) if diffs.size > 0 else np.zeros(n_frames, dtype=np.float64)
+    powers = np.mean(frames * frames, axis=1)
+
+    nz_h = height[height > 0]
+    nz_p = powers[powers > 0]
+    floor_h = float(np.percentile(nz_h, 10)) if nz_h.size > 0 else 0.0
+    floor_p = float(np.percentile(nz_p, 10)) if nz_p.size > 0 else 0.0
+
+    thresh_h = max(floor_h * 2.0, 1e-9)
+    thresh_p = max(floor_p * 10.0, 1e-9)
+    audio_duration = len(audio) / float(sample_rate)
+
+    kept: list[TranscriptSegment] = []
+    for idx, seg in enumerate(segments):
+        s_idx = max(0, min(n_frames - 1, int(seg.start * sample_rate // frame_len)))
+        e_idx = max(s_idx + 1, min(n_frames, int(math.ceil(seg.end * sample_rate / frame_len))))
+
+        seg_h = float(np.mean(height[s_idx:e_idx]))
+        seg_p = float(np.mean(powers[s_idx:e_idx]))
+
+        norm_text = re.sub(r"[^\w\s.]", "", seg.text.lower()).strip().strip(".")
+        if norm_text in _WHISPER_PHANTOM_PHRASES and seg_h <= 1e-9 and seg_p <= 1e-9:
+            continue
+
+        gap_before = seg.start if idx == 0 else (seg.start - segments[idx - 1].end)
+        gap_after = (
+            (audio_duration - seg.end)
+            if idx == len(segments) - 1
+            else (segments[idx + 1].start - seg.end)
+        )
+        seg_dur = max(0.0, seg.end - seg.start)
+
+        if (
+            seg_dur <= 6.0
+            and gap_before >= 1.0
+            and gap_after >= 1.0
+            and seg_h <= thresh_h
+            and seg_p <= thresh_p
+        ):
+            continue
+
+        kept.append(seg)
+
+    return kept
 
 
 def transcribe_with_whisper(
@@ -322,6 +642,7 @@ def transcribe_with_whisper(
     compute_type: str = "auto",
     beam_size: int = 2,
     batch_size: int = 8,
+    initial_prompt: str | None = None,
     log: LogFn | None = None,
     on_progress: ProgressFn | None = None,
     on_segment: SegmentFn | None = None,
@@ -332,42 +653,62 @@ def transcribe_with_whisper(
     if cancel_event and cancel_event.is_set():
         raise TranscriptionCancelled("Transcription cancelled.")
 
-    model, resolved_device, resolved_compute = _get_whisper_model(
-        model_size,
-        device,
-        compute_type,
-        log=log,
-    )
+    # Load model weights and decode audio concurrently for faster startup.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        model_future = executor.submit(
+            _get_whisper_model,
+            model_size,
+            device,
+            compute_type,
+            log=log,
+        )
+        audio_future = executor.submit(
+            _decode_audio_ffmpeg,
+            audio_path,
+            cancel_event=cancel_event,
+        )
+        done, _pending = concurrent.futures.wait(
+            [model_future, audio_future],
+            return_when=concurrent.futures.FIRST_EXCEPTION,
+        )
+        for fut in done:
+            exc = fut.exception()
+            if exc is not None:
+                raise exc
+        audio = audio_future.result()
+        model, resolved_device, resolved_compute = model_future.result()
 
     if cancel_event and cancel_event.is_set():
         raise TranscriptionCancelled("Transcription cancelled.")
 
-    audio = _decode_audio_ffmpeg(audio_path)
     audio_duration = len(audio) / 16000.0 if len(audio) > 0 else 0.0
 
     use_batched = batch_size > 1 and audio_duration >= 15.0
     t_start = time.perf_counter()
 
+    prompt = initial_prompt.strip() if initial_prompt and initial_prompt.strip() else None
+    transcribe_kwargs: dict[str, Any] = {
+        "language": language,
+        "beam_size": beam_size,
+        "vad_filter": True,
+        "vad_parameters": {"min_silence_duration_ms": 500},
+        "condition_on_previous_text": False,
+        "no_speech_threshold": 0.6,
+        "compression_ratio_threshold": 2.4,
+        "repetition_penalty": 1.1,
+        "hallucination_silence_threshold": 1.0,
+    }
+    if prompt is not None:
+        transcribe_kwargs["initial_prompt"] = prompt
+
     if use_batched:
         pipeline = BatchedInferencePipeline(model=model)
-        raw_segments, info = pipeline.transcribe(
-            audio,
-            language=language,
-            batch_size=batch_size,
-            beam_size=beam_size,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
-            condition_on_previous_text=False,
-        )
+        transcribe_kwargs["batch_size"] = batch_size
+        filtered_kwargs = _filter_supported_kwargs(pipeline.transcribe, transcribe_kwargs)
+        raw_segments, info = pipeline.transcribe(audio, **filtered_kwargs)
     else:
-        raw_segments, info = model.transcribe(
-            audio,
-            language=language,
-            beam_size=beam_size,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
-            condition_on_previous_text=False,
-        )
+        filtered_kwargs = _filter_supported_kwargs(model.transcribe, transcribe_kwargs)
+        raw_segments, info = model.transcribe(audio, **filtered_kwargs)
 
     detected_lang = getattr(info, "language", language)
     duration = float(getattr(info, "duration", None) or audio_duration or 0.0)
@@ -382,6 +723,7 @@ def transcribe_with_whisper(
     segments: list[TranscriptSegment] = []
     last_log_pct = -5
     last_log_time = t_start
+    last_touch_time = t_start
 
     for raw_seg in raw_segments:
         if cancel_event and cancel_event.is_set():
@@ -397,6 +739,10 @@ def transcribe_with_whisper(
             on_segment(seg)
 
         now = time.perf_counter()
+        if (now - last_touch_time) >= 30.0:
+            _MODEL_CACHE.touch()
+            last_touch_time = now
+
         elapsed = max(0.05, now - t_start)
         if duration > 0:
             pct = min(99, max(1, int((seg.end / duration) * 100)))
@@ -421,6 +767,14 @@ def transcribe_with_whisper(
                 eta_str = f", ETA ~{int(eta_seconds)}s" if eta_seconds is not None else ""
                 log(f"  Whisper progress: {pct}% ({speed_x:.1f}x realtime{eta_str})")
 
+    _MODEL_CACHE.touch()
+
+    before_filter = len(segments)
+    segments = _filter_quiet_hallucinations(audio, segments)
+    dropped = before_filter - len(segments)
+    if dropped > 0 and log:
+        log(f"Filtered {dropped} quiet hallucination segment(s).")
+
     total_elapsed = max(0.05, time.perf_counter() - t_start)
     if log and duration > 0:
         log(f"  Whisper progress: 100% ({duration / total_elapsed:.1f}x realtime, {total_elapsed:.1f}s)")
@@ -439,6 +793,7 @@ def transcribe_video(
     compute_type: str = "auto",
     beam_size: int = 2,
     batch_size: int = 8,
+    initial_prompt: str | None = None,
     keep_audio_dir: Path | None = None,
     log: LogFn | None = None,
     on_progress: ProgressFn | None = None,
@@ -531,11 +886,22 @@ def transcribe_video(
     if cancel_event and cancel_event.is_set():
         raise TranscriptionCancelled("Transcription cancelled.")
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="vt-audio-"))
+    temp_dir = Path(tempfile.mkdtemp(prefix="vt-audio-")) if keep_audio_dir is None else None
     try:
-        work_dir = keep_audio_dir if keep_audio_dir else temp_dir
+        work_dir = keep_audio_dir if keep_audio_dir is not None else temp_dir
+        assert work_dir is not None
         logger("Downloading/extracting audio...")
-        audio_path = prepare_audio(source, work_dir)
+        audio_path = prepare_audio(source, work_dir, copy_local=keep_audio_dir is not None)
+        if keep_audio_dir is not None:
+            keep_resolved = keep_audio_dir.resolve()
+            if audio_path.parent.resolve() != keep_resolved or not audio_path.name.startswith(
+                "audio."
+            ):
+                ext = audio_path.suffix.lower() or ".bin"
+                dest = keep_resolved / f"audio{ext}"
+                if audio_path.resolve() != dest:
+                    shutil.copy2(audio_path, dest)
+                audio_path = dest
         logger(f"Audio ready: {audio_path}")
 
         segments, detected_lang, whisper_duration = transcribe_with_whisper(
@@ -546,6 +912,7 @@ def transcribe_video(
             compute_type=compute_type,
             beam_size=beam_size,
             batch_size=batch_size,
+            initial_prompt=initial_prompt,
             log=logger,
             on_progress=on_progress,
             on_segment=on_segment,
@@ -562,5 +929,5 @@ def transcribe_video(
             model=model_size,
         )
     finally:
-        if not keep_audio_dir:
+        if temp_dir is not None:
             shutil.rmtree(temp_dir, ignore_errors=True)

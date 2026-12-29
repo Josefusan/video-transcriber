@@ -15,8 +15,9 @@ Universal open-source **CLI**, **Local Web GUI**, **Python library**, and **MCP 
   - `auto` *(default)*: Uses manual captions when available, falls back to auto-generated captions, and automatically downloads audio + runs local **Faster-Whisper** if no captions exist.
   - `whisper`: Always downloads/extracts audio via `yt-dlp`/`ffmpeg` and transcribes locally with **Faster-Whisper** (VAD silence filtering, clean punctuation, works on any URL or local file).
   - `captions`: Only fetches existing captions/subtitles (fastest).
-- **Clean multi-format output:** Generates timestamped Markdown (`transcript.md`), plain text (`transcript.txt`), SubRip subtitles (`transcript.srt`), and structured JSON (`transcript.json`).
-- **Tactile Local Web GUI:** Launch `uv run video-transcriber-ui --open` for a Bencho-inspired Tailwind studio interface with URL inspection, drag-and-drop file uploads, live SSE progress pill, transcript library, in-transcript search, and one-click export.
+- **Clean multi-format output:** Generates timestamped Markdown (`transcript.md`), plain text (`transcript.txt`), 42-col CJK-aware SubRip (`transcript.srt`) and WebVTT (`transcript.vtt`), and structured JSON (`transcript.json`).
+- **High-performance local Whisper engine:** Batched inference (`BatchedInferencePipeline`), Apple Silicon P-core sizing + MPS GPU auto-detection, concurrent model load + cancelable `ffmpeg` decode, 5-minute idle-evicting model cache, custom vocabulary prompt (`--prompt`), and quiet-stretch hallucination filtering.
+- **Bencho × Vein Local Web Studio:** Launch `uv run video-transcriber-ui --open` for a monochrome + crimson-when-alive studio UI featuring a collapsible frosted sidebar, cross-transcript snippet search (`⌘⇧F`), one-click browser mic recording, synced click-to-seek audio playback with a Living Crimson Vein scrubber/waveform hairline, inline rename with `⌘Z` undo, `⌘,` settings popover, and whole-window drag-and-drop.
 - **Built-in MCP server:** Expose `get_video_info`, `transcribe_video`, and `save_transcript_files` directly to Claude Desktop, Claude Code, Cursor, or any Model Context Protocol client.
 
 ## Prerequisites

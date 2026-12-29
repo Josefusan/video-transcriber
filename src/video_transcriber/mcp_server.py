@@ -14,8 +14,11 @@ from .formatters import (
     render_markdown,
     render_srt,
     render_text,
+    render_vtt,
     write_outputs,
 )
+from .skills import extract_skills as _extract_skills
+from .skills import load_transcript_result, write_skill_bundle
 from .sources import get_video_metadata
 from .transcribers import transcribe_video as _transcribe_video
 
@@ -60,8 +63,9 @@ def transcribe_video(
     model_size: str = "base",
     language: str | None = None,
     allow_auto_captions: bool = True,
-    output_format: Literal["md", "txt", "srt", "json"] = "md",
+    output_format: Literal["md", "txt", "srt", "vtt", "json"] = "md",
     save_to_dir: str | None = None,
+    initial_prompt: str | None = None,
 ) -> dict[str, Any]:
     """Transcribe any video URL or local video/audio file and return the transcript.
 
@@ -72,13 +76,15 @@ def transcribe_video(
         model_size: Faster-Whisper model size (tiny, base, small, medium, large-v3, distil-large-v3).
         language: Optional ISO language code (e.g. 'en', 'es', 'fr'). Auto-detected if omitted.
         allow_auto_captions: Whether to accept auto-generated captions before falling back to Whisper.
-        output_format: Format of the returned transcript string ('md', 'txt', 'srt', or 'json').
+        output_format: Format of the returned transcript string ('md', 'txt', 'srt', 'vtt', or 'json').
         save_to_dir: Optional directory path to also write the transcript file on disk.
+        initial_prompt: Optional custom vocabulary or context prompt to guide Whisper.
     """
     renderers = {
         "md": render_markdown,
         "txt": render_text,
         "srt": render_srt,
+        "vtt": render_vtt,
         "json": render_json,
     }
     if output_format not in renderers:
@@ -91,6 +97,7 @@ def transcribe_video(
             model_size=model_size,
             language=language,
             allow_auto_captions=allow_auto_captions,
+            initial_prompt=initial_prompt,
             log=_stderr_log,
         )
 
@@ -123,10 +130,11 @@ def save_transcript_files(
     language: str | None = None,
     allow_auto_captions: bool = True,
     formats: list[str] | None = None,
+    initial_prompt: str | None = None,
 ) -> dict[str, Any]:
     """Transcribe a video and save transcript files to disk without returning full text inline.
 
-    Useful for long videos when you want files saved on disk (md, txt, srt, json)
+    Useful for long videos when you want files saved on disk (md, txt, srt, vtt, json)
     rather than streaming the entire transcript into context.
 
     Args:
@@ -136,9 +144,10 @@ def save_transcript_files(
         model_size: Faster-Whisper model size (default: 'base').
         language: Optional language code (e.g. 'en').
         allow_auto_captions: Whether to accept auto-generated captions before falling back to Whisper.
-        formats: List of formats to write from ['md', 'txt', 'srt', 'json']. Defaults to all four.
+        formats: List of formats to write from ['md', 'txt', 'srt', 'vtt', 'json']. Defaults to all five.
+        initial_prompt: Optional custom vocabulary or context prompt to guide Whisper.
     """
-    selected_formats = formats or ["md", "txt", "srt", "json"]
+    selected_formats = formats or ["md", "txt", "srt", "vtt", "json"]
 
     with contextlib.redirect_stdout(sys.stderr):
         result = _transcribe_video(
@@ -147,6 +156,7 @@ def save_transcript_files(
             model_size=model_size,
             language=language,
             allow_auto_captions=allow_auto_captions,
+            initial_prompt=initial_prompt,
             log=_stderr_log,
         )
 
@@ -161,6 +171,59 @@ def save_transcript_files(
         "segment_count": len(result.segments),
         "word_count": len(result.full_text.split()),
         "saved_files": {fmt: str(path) for fmt, path in written.items()},
+    }
+
+
+@mcp.tool()
+def extract_skills_from_transcript(
+    transcript_path: str,
+    output_dir: str | None = None,
+    max_skills: int = 8,
+    min_words_per_skill: int = 110,
+) -> dict[str, Any]:
+    """Deterministically parse a saved video transcript into modular topic-based SKILL.md files.
+
+    Uses zero-LLM discourse transition detection + TextTiling TF-IDF topic segmentation
+    to split a video transcript into distinct topic skills with YAML frontmatter,
+    workflows, rules/guardrails, referenced tools/metrics, and timestamped excerpts.
+
+    Args:
+        transcript_path: Path to a transcript directory (containing transcript.json) or transcript.json file.
+        output_dir: Optional directory to write skills into. Defaults to <transcript_dir>/skills.
+        max_skills: Maximum number of topic skills to generate (1-15, default: 8).
+        min_words_per_skill: Minimum words per topic skill (default: 110).
+    """
+    with contextlib.redirect_stdout(sys.stderr):
+        src = Path(transcript_path).expanduser().resolve()
+        result = load_transcript_result(src)
+        bundle = _extract_skills(
+            result,
+            max_skills=max_skills,
+            min_words_per_skill=min_words_per_skill,
+        )
+        out_path = (
+            Path(output_dir).expanduser().resolve()
+            if output_dir
+            else ((src if src.is_dir() else src.parent) / "skills")
+        )
+        written = write_skill_bundle(bundle, out_path)
+
+    return {
+        "source_title": bundle.source_title,
+        "skill_count": bundle.skill_count,
+        "output_dir": str(out_path),
+        "saved_files": {name: str(path) for name, path in written.items()},
+        "skills": [
+            {
+                "slug": sk.slug,
+                "title": sk.title,
+                "description": sk.description,
+                "time_range": f"{sk.start_formatted}-{sk.end_formatted}",
+                "word_count": sk.word_count,
+                "keywords": sk.keywords,
+            }
+            for sk in bundle.skills
+        ],
     }
 
 
