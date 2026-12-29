@@ -13,6 +13,12 @@ Permanent engineering conventions and user preferences for this repository:
 - Never cap uploaded image counts or extracted skill counts (`max_files=100_000`, `max_skills=0` = All).
 - Keep all submitted images in `transcripts/<slug>/images/` (gitignored) for gallery preview and run local Apple Vision OCR (Tesseract fallback) in parallel.
 
-## 3. Privacy & Open-Source Hygiene
-- Never commit personal transcripts, audio, videos, screenshots, or `.skill-naming-memory.json` (all excluded via `.gitignore`).
+## 3. Sidebar Folders & Pinned Chats
+- Persist sidebar folders (id, name, collapsed state), pinned chat order, and transcript-to-folder assignments in `transcripts/.library-organization.json` (gitignored).
+- Deleting a folder must only unassign its transcripts—never delete the transcripts themselves.
+- Keep internal sidebar drag-and-drop (`application/x-vt-slug`) isolated from whole-window file drag-and-drop so moving chats into folders never triggers the full-window file-drop inversion overlay.
+
+## 4. Privacy, Verification & Persistent Service
+- Never commit personal transcripts, audio, videos, screenshots, `.skill-naming-memory.json`, or `.library-organization.json` (all excluded via `.gitignore` inside `transcripts/`).
 - Always verify changes with `uv run ruff check .`, `uv run pytest`, and `node --check` on the inline UI script before committing or restarting the persistent LaunchAgent (`com.josefusan.video-transcriber-ui`).
+- See [MEMORY.md](MEMORY.md) for architecture/pitfalls and [HANDOFF.md](HANDOFF.md) for service management and session continuity.
