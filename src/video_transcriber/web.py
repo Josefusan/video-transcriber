@@ -42,6 +42,7 @@ from .skills import (
     extract_skills,
     load_skill_bundle,
     load_transcript_result,
+    record_naming_memory,
     rename_skill_in_bundle,
     sanitize_skill_filename,
     write_skill_bundle,
@@ -511,6 +512,7 @@ def _infer_stage_and_progress(message: str, current_progress: int) -> tuple[str 
 
 def create_app(transcripts_dir: Path | None = None) -> Starlette:
     base_dir = (transcripts_dir or (Path.cwd() / "transcripts")).expanduser().resolve()
+    naming_memory_path = base_dir / ".skill-naming-memory.json"
     jobs: dict[str, JobState] = {}
     jobs_lock = threading.Lock()
 
@@ -732,6 +734,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                     res,
                     max_skills=max_skills,
                     min_words_per_skill=min_words,
+                    memory_path=naming_memory_path,
                 )
                 write_skill_bundle(bundle, target / "skills")
                 return JSONResponse(bundle.to_dict())
@@ -766,6 +769,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                 res,
                 max_skills=max(0, max_skills),
                 min_words_per_skill=max(15, min_words),
+                memory_path=naming_memory_path,
             )
             write_skill_bundle(bundle, target / "skills")
             return JSONResponse(bundle.to_dict())
@@ -797,7 +801,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             bundle = await asyncio.to_thread(extract_skills, res, max_skills=0)
 
         try:
-            rename_skill_in_bundle(
+            updated_sk = rename_skill_in_bundle(
                 bundle,
                 idx,
                 title=body.get("title") if isinstance(body.get("title"), str) else None,
@@ -805,9 +809,45 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                 filename=body.get("filename") if isinstance(body.get("filename"), str) else None,
             )
             write_skill_bundle(bundle, target / "skills")
+            record_naming_memory(
+                naming_memory_path,
+                keywords=updated_sk.keywords,
+                title=updated_sk.title,
+                slug=updated_sk.slug,
+                filename=updated_sk.filename,
+            )
             return JSONResponse(bundle.to_dict())
         except IndexError:
             return JSONResponse({"error": "Skill not found"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def auto_name_transcript_skills(request: Request) -> JSONResponse:
+        slug = request.path_params["slug"]
+        target = _safe_transcript_dir(base_dir, slug)
+        if target is None or not target.is_dir():
+            return JSONResponse({"error": "Transcript not found"}, status_code=404)
+
+        max_skills = 0
+        try:
+            raw_body = await request.body()
+            if raw_body:
+                body = json.loads(raw_body)
+                if "max_skills" in body:
+                    max_skills = int(body["max_skills"])
+        except Exception:
+            pass
+
+        try:
+            res = load_transcript_result(target)
+            bundle = await asyncio.to_thread(
+                extract_skills,
+                res,
+                max_skills=max(0, max_skills),
+                memory_path=naming_memory_path,
+            )
+            write_skill_bundle(bundle, target / "skills")
+            return JSONResponse(bundle.to_dict())
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -1304,6 +1344,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         Route("/api/transcripts/{slug}/download/{fmt}", download_transcript, methods=["GET"]),
         Route("/api/transcripts/{slug}/skills", get_transcript_skills, methods=["GET"]),
         Route("/api/transcripts/{slug}/skills", generate_transcript_skills, methods=["POST"]),
+        Route("/api/transcripts/{slug}/skills/auto-name", auto_name_transcript_skills, methods=["POST"]),
         Route("/api/transcripts/{slug}/skills/download", download_transcript_skills, methods=["GET"]),
         Route("/api/transcripts/{slug}/skills/{idx:int}", rename_transcript_skill, methods=["PATCH"]),
         Route("/api/transcripts/{slug}/skills/{idx:int}/download", download_single_skill, methods=["GET"]),

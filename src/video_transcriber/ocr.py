@@ -463,8 +463,32 @@ def extract_text_from_images(
                 cursor += dur + 3.0
 
         final_title = first_title or "Image Extraction"
-        if total > 1 and not title:
-            final_title = f"{final_title} (+{total - 1} more)"
+        if not title:
+            from .skills import _is_generic_filename, extract_skills
+
+            if _is_generic_filename(final_title) and all_segments:
+                temp_meta = VideoMetadata(
+                    source=primary_source,
+                    title=final_title,
+                    is_url=first_is_url,
+                    channel=f"{total} image{'s' if total != 1 else ''}",
+                    duration_seconds=None,
+                    extractor="image-ocr",
+                    webpage_url=primary_source if first_is_url else None,
+                )
+                inferred = extract_skills(
+                    TranscriptResult(
+                        metadata=temp_meta,
+                        segments=all_segments,
+                        method=method_used,
+                        language=language or "auto",
+                    ),
+                    max_skills=0,
+                )
+                if inferred.source_title and not _is_generic_filename(inferred.source_title):
+                    final_title = inferred.source_title
+            elif total > 1:
+                final_title = f"{final_title} (+{total - 1} more)"
 
         meta = VideoMetadata(
             source=primary_source,

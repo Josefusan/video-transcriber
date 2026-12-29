@@ -2879,6 +2879,31 @@
       audioEl.play().catch(() => {});
     }
 
+    async function autoNameAllSkills() {
+      const data = state.activeTranscript;
+      if (!data) return;
+      const count = state.skillMaxCount !== undefined ? state.skillMaxCount : 0;
+      playSfx('tick');
+      try {
+        const res = await fetch(`/api/transcripts/${encodeURIComponent(data.slug)}/skills/auto-name`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ max_skills: count }),
+        });
+        const bundle = await res.json();
+        if (!res.ok) throw new Error(bundle.error || 'Auto-naming failed');
+        bundle._slug = data.slug;
+        state.skillsBundle = bundle;
+        state.activeSkillIdx = 0;
+        playSfx('copy');
+        showToast(`Auto-named ${bundle.skill_count} skill .md files from context`);
+        renderSkillsPanel();
+      } catch (err) {
+        playSfx('error');
+        showToast(err.message);
+      }
+    }
+
     function getSkillDownloadFilename(sk) {
       const fname = (sk && sk.filename) ? sk.filename : 'SKILL.md';
       return fname !== 'SKILL.md' ? fname : `${sk.slug}.md`;
@@ -3166,6 +3191,12 @@
                   ${[[0, 'All'], [3, '3'], [5, '5'], [8, '8'], [12, '12'], [25, '25']].map(([n, lbl]) => `<option value="${n}" ${n === maxCount ? 'selected' : ''}>${lbl}</option>`).join('')}
                 </select>
               </label>
+              <button
+                type="button"
+                onclick="autoNameAllSkills()"
+                class="b-press h-7 px-2.5 rounded-lg border border-[var(--line)] hover:bg-[var(--fill)] text-[11px] font-medium text-[var(--ink)] cursor-pointer"
+                title="Deterministically auto-name all skill .md files from photo/transcript context"
+              >Auto-Name</button>
               <button
                 type="button"
                 onclick="toggleSkillBatchRename()"

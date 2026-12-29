@@ -240,15 +240,45 @@ _IMAGE_HEADING_RE = re.compile(
     r"^(?:Image\s+\d+:\s*(?P<img_title>.+)|(?:\d+[.)]\s+|#{1,3}\s+)(?P<num_title>[A-Za-z0-9][^\n]{2,80}))$"
 )
 
+_GENERIC_FILENAME_RE = re.compile(
+    r"(?i)^(?:screenshot|screen[\s_-]*shot|img|image|dsc|pxl|photo|pic|picture|capture|paste|clip|upload|scan|file|doc|slide|page)[\s_\-0-9t:.]*$"
+    r"|^(?:\d{4}[-_]\d{2}[-_]\d{2}[t_\- ]?\d{2}[-_:]?\d{2}[-_:]?\d{2}.*)$"
+    r"|^[0-9a-f]{8,}$"
+)
+
+_IMAGE_MARKER_LINE_RE = re.compile(r"^Image\s+\d+:\s*(.+)$", re.IGNORECASE)
+_SECTION_BANNER_RE = re.compile(
+    r"(?i)\b(?:section|part|chapter|module|lesson|pillar|phase)\s*0*\d{1,2}\b"
+)
+
+
+def _is_generic_filename(text: str | None) -> bool:
+    if not text:
+        return True
+    cleaned = re.sub(r"\(\+\d+\s+more\)$", "", text.strip(), flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return True
+    if _GENERIC_FILENAME_RE.match(cleaned):
+        return True
+    # Catch timestamped screenshot names like "screenshot-2026-12-29T01-54-49-1"
+    if re.search(r"(?i)screenshot|20\d{2}[-_]\d{2}[-_]\d{2}[t_\-]\d{2}", cleaned):
+        return True
+    return False
+
 
 def _detect_explicit_cue(paragraph_text: str) -> tuple[float, str | None]:
     """Check the opening 180 chars of a paragraph for a spoken or visual topic shift."""
     stripped = paragraph_text.strip()
     img_m = _IMAGE_HEADING_RE.match(stripped)
     if img_m:
-        raw_title = (img_m.group("img_title") or img_m.group("num_title") or "").strip(" .:-")
-        if raw_title:
-            return 2.2, raw_title
+        img_title = (img_m.group("img_title") or "").strip(" .:-")
+        num_title = (img_m.group("num_title") or "").strip(" .:-")
+        if img_title:
+            # Always treat Image N markers as strong topic boundaries,
+            # but ignore generic screenshot/camera filenames as titles!
+            return 2.4, None if _is_generic_filename(img_title) else img_title
+        if num_title:
+            return 2.2, num_title
 
     head = stripped[:180]
     m = _EXPLICIT_TRANSITION_RE.search(head)
@@ -479,14 +509,17 @@ def _extract_topic_keywords(
 
 def _smart_title_case(phrase: str) -> str:
     minor = {"a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "vs", "with"}
-    acronyms = {"ai", "api", "b2b", "b2c", "cli", "cpu", "crm", "cta", "esp", "gpu", "gtm", "icp", "kv", "llm", "llms", "mcp", "moe", "mps", "sdr", "sdrs", "sop", "srt", "tam", "ui", "url", "ux", "vad", "vtt"}
+    acronyms = {"ai", "api", "b2b", "b2c", "cli", "cpu", "crm", "cta", "dm", "dms", "esp", "gpu", "gtm", "icp", "kv", "llm", "llms", "mcp", "moe", "mps", "ocr", "sdr", "sdrs", "sop", "srt", "tam", "ui", "url", "ux", "vad", "vtt"}
+    special_case = {"linkedin": "LinkedIn", "youtube": "YouTube", "chatgpt": "ChatGPT", "openai": "OpenAI", "github": "GitHub", "inmail": "InMail", "inmails": "InMails"}
     words = phrase.split()
     out: list[str] = []
     for i, w in enumerate(words):
         low = w.lower()
-        if low in acronyms:
+        if low in special_case:
+            out.append(special_case[low])
+        elif low in acronyms:
             out.append(low.upper())
-        elif any(c.isupper() for c in w[1:]):
+        elif not w.isupper() and any(c.isupper() for c in w[1:]):
             out.append(w)  # preserve CamelCase like PagedAttention / SGLang
         elif i > 0 and low in minor:
             out.append(low)
@@ -495,15 +528,224 @@ def _smart_title_case(phrase: str) -> str:
     return " ".join(out)
 
 
+def _normalize_banner_key(text: str) -> str:
+    cleaned = _SECTION_BANNER_RE.sub("", text)
+    cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned.lower()).strip()
+    # Strip trailing standalone page numbers (e.g. "learn linkedin outreach in 2027 4")
+    cleaned = re.sub(r"\s+\d{1,2}$", "", cleaned).strip()
+    return cleaned
+
+
+def _detect_running_headers(
+    topic_groups: list[tuple[list[tuple[float, float, str]], str | None]],
+) -> tuple[set[str], str | None]:
+    """Detect repeated page/slide banners across multi-image groups (e.g. deck title on every slide)."""
+    if len(topic_groups) < 2:
+        return set(), None
+
+    counts: Counter[str] = Counter()
+    display_map: dict[str, str] = {}
+    for grp_paras, _ in topic_groups:
+        seen_in_group: set[str] = set()
+        for _, _, text in grp_paras[:4]:
+            stripped = text.strip()
+            if _IMAGE_MARKER_LINE_RE.match(stripped):
+                continue
+            # Split off trailing "— 4 SECTION 06" tails when checking for running banners
+            head_part = re.split(r"\s+—\s+", stripped, maxsplit=1)[0].strip()
+            if not (6 <= len(head_part) <= 75):
+                continue
+            key = _normalize_banner_key(head_part)
+            if len(key.split()) < 2 or key in seen_in_group:
+                continue
+            seen_in_group.add(key)
+            counts[key] += 1
+            if key not in display_map or (not head_part.isupper() and display_map[key].isupper()):
+                display_map[key] = head_part
+
+    threshold = max(2, int(len(topic_groups) * 0.4))
+    running = {k for k, c in counts.items() if c >= threshold}
+    top_banner: str | None = None
+    if running:
+        best_key = max(running, key=lambda k: (counts[k], len(k)))
+        top_banner = _smart_title_case(display_map[best_key])
+    return running, top_banner
+
+
+def _clean_visual_heading_candidate(raw: str) -> str | None:
+    text = raw.strip()
+    if not text:
+        return None
+    # If SECTION/PART markers appear, focus on the clean title text AFTER the last marker
+    sec_matches = list(_SECTION_BANNER_RE.finditer(text))
+    if sec_matches:
+        after_last = text[sec_matches[-1].end() :].strip(" —-:|0123456789")
+        if len(after_last) >= 6:
+            text = after_last
+        else:
+            text = _SECTION_BANNER_RE.sub(" ", text)
+
+    text = re.sub(r"^\s*(?:[-•*▪◦●‣]|\d+[.)]|#{1,3}|\d{1,2}\s*[—\-:|])\s*", "", text)
+    text = re.sub(r"\s+—\s+\d{1,2}\b", " ", text)
+    text = re.sub(r"\s+—\s+", " & ", text)
+    text = re.sub(r"^[\s—\-:&|]+|[\s—\-:&|]+$", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or len(text) < 4:
+        return None
+    # Reject lines that look like pure numbers, currency tables, or URLs
+    if re.match(r"^[\d$€%,.\s\-/]+$", text) or "http://" in text or "https://" in text:
+        return None
+
+    # Cleanly trim overly long multi-column headings without leaving dangling words
+    dangling = {
+        "a", "an", "and", "at", "before", "by", "delete", "for", "from", "her", "his",
+        "in", "into", "my", "of", "on", "once", "or", "our", "pitch", "that", "the",
+        "their", "to", "with", "your", "&",
+    }
+    words = text.split()
+    if len(words) > 10:
+        first_clause = re.split(r"[.!?]", text, maxsplit=1)[0].strip()
+        fc_words = first_clause.split()
+        if 3 <= len(fc_words) <= 10:
+            words = fc_words
+        else:
+            words = words[:9]
+    while len(words) > 2 and words[-1].lower() in dangling:
+        words.pop()
+    while len(words) > 2 and words[0].isdigit():
+        words.pop(0)
+    if len(words) < 2:
+        return None
+    return _smart_title_case(" ".join(words))
+
+
+def _extract_contextual_heading(
+    grp_paras: list[tuple[float, float, str]],
+    running_headers: set[str],
+) -> str | None:
+    """Extract the most informative contextual title directly from the photo/topic content."""
+    content_paras = [
+        p[2].strip()
+        for p in grp_paras
+        if p[2].strip() and not _IMAGE_MARKER_LINE_RE.match(p[2].strip())
+    ]
+    if not content_paras:
+        return None
+
+    # Pass 1: Look in the first 4 blocks for an explicit SECTION / heading line (ignoring running banners)
+    for idx, line in enumerate(content_paras[:4]):
+        head_part = re.split(r"\s+—\s+", line, maxsplit=1)[0].strip()
+        if _normalize_banner_key(head_part) in running_headers:
+            # If the running banner line also carries a SECTION heading after "—", inspect the remainder
+            if "—" in line and _SECTION_BANNER_RE.search(line):
+                after = line.split("—", 1)[1].strip()
+                cleaned_after = _clean_visual_heading_candidate(after)
+                if cleaned_after and len(cleaned_after.split()) >= 2:
+                    return cleaned_after
+            continue
+
+        if _SECTION_BANNER_RE.search(line):
+            cleaned = _clean_visual_heading_candidate(line)
+            if cleaned and len(cleaned.split()) >= 2:
+                return cleaned
+            # If this line was ONLY "SECTION 06 — SECTION 07", check the very next block!
+            if idx + 1 < len(content_paras):
+                nxt = _clean_visual_heading_candidate(content_paras[idx + 1])
+                if nxt and len(nxt.split()) >= 2:
+                    return nxt
+
+    # Pass 2: Short title-like first non-banner block (e.g. slide cover headline)
+    for line in content_paras[:3]:
+        if _normalize_banner_key(line) in running_headers:
+            continue
+        if 8 <= len(line) <= 78 and not line.endswith("."):
+            cleaned = _clean_visual_heading_candidate(line)
+            if cleaned and 2 <= len(cleaned.split()) <= 9:
+                return cleaned
+
+    return None
+
+
+def _load_naming_memory(memory_path: Path | None) -> dict[str, Any]:
+    if memory_path is None or not memory_path.exists():
+        return {"filename_style": "contextual", "overrides": []}
+    try:
+        data = json.loads(memory_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("filename_style", "contextual")
+            data.setdefault("overrides", [])
+            return data
+    except Exception:
+        pass
+    return {"filename_style": "contextual", "overrides": []}
+
+
+def record_naming_memory(
+    memory_path: Path,
+    *,
+    keywords: list[str],
+    title: str,
+    slug: str,
+    filename: str,
+) -> None:
+    """Persist a user's skill naming preference into local naming memory."""
+    memory_path.parent.mkdir(parents=True, exist_ok=True)
+    mem = _load_naming_memory(memory_path)
+    overrides: list[dict[str, Any]] = list(mem.get("overrides") or [])
+    kw_set = sorted({k.lower() for k in keywords[:6] if k})
+    entry = {
+        "keywords": kw_set,
+        "title": title,
+        "slug": slug,
+        "filename": sanitize_skill_filename(filename),
+    }
+    # Update existing entry with matching slug or keyword signature
+    replaced = False
+    for i, existing in enumerate(overrides):
+        if existing.get("slug") == slug or (kw_set and existing.get("keywords") == kw_set):
+            overrides[i] = entry
+            replaced = True
+            break
+    if not replaced:
+        overrides.append(entry)
+    mem["overrides"] = overrides[-200:]
+    memory_path.write_text(json.dumps(mem, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _match_naming_memory(
+    memory: dict[str, Any],
+    keywords: list[str],
+) -> dict[str, Any] | None:
+    kw_set = {k.lower() for k in keywords[:6] if k}
+    if len(kw_set) < 2:
+        return None
+    best: dict[str, Any] | None = None
+    best_overlap = 0.0
+    for entry in memory.get("overrides") or []:
+        e_kws = {str(k).lower() for k in (entry.get("keywords") or [])}
+        if len(e_kws) < 2:
+            continue
+        overlap = len(kw_set & e_kws) / max(1, len(kw_set | e_kws))
+        if overlap >= 0.65 and overlap > best_overlap:
+            best_overlap = overlap
+            best = entry
+    return best
+
+
 def _derive_topic_title(
     cue_hint: str | None,
     keywords: list[str],
     bigrams: list[str],
     index: int,
+    *,
+    visual_heading: str | None = None,
 ) -> str:
-    # Only accept a spoken cue hint if it carries genuine topical words (not "next step", "asks the last question", etc.)
+    if visual_heading:
+        return visual_heading
+
+    # Only accept a spoken cue hint if it carries genuine topical words (not generic filenames or filler)
     valid_hint: str | None = None
-    if cue_hint:
+    if cue_hint and not _is_generic_filename(cue_hint):
         hint_words = [w.lower() for w in re.findall(r"[A-Za-z0-9\-]+", cue_hint)]
         meaningful = [w for w in hint_words if w not in _STOPWORDS and w not in _TITLE_NOISE_WORDS and len(w) >= 2]
         if meaningful and len(meaningful) >= max(1, len(hint_words) // 2):
@@ -701,8 +943,9 @@ def extract_skills(
     *,
     max_skills: int = 8,
     min_words_per_skill: int = 110,
+    memory_path: Path | None = None,
 ) -> SkillBundle:
-    """Deterministically parse a video transcript into topic-segmented Agent Skills."""
+    """Deterministically parse a video or image transcript into context-named Agent Skills."""
     is_img = (result.metadata.extractor or "").lower() == "image-ocr"
     raw_paras = (
         [(seg.start, seg.text.strip()) for seg in result.segments if seg.text.strip()]
@@ -745,25 +988,65 @@ def extract_skills(
         is_image_source=is_img,
     )
 
-    topic_texts = [" ".join(p[2] for p in grp) for grp, _ in topic_groups]
+    running_headers, series_banner = _detect_running_headers(topic_groups)
+    memory = _load_naming_memory(memory_path)
+
+    # Strip "Image N: screenshot-..." marker lines from keyword analysis so filenames don't pollute keywords
+    topic_texts = [
+        " ".join(p[2] for p in grp if not _IMAGE_MARKER_LINE_RE.match(p[2].strip()))
+        for grp, _ in topic_groups
+    ]
     source_url = result.metadata.webpage_url or (
         result.metadata.source if result.metadata.is_url else None
     )
+
+    effective_source_title = result.metadata.title
+    if is_img and _is_generic_filename(effective_source_title):
+        if series_banner:
+            effective_source_title = series_banner
+        elif topic_groups:
+            first_h = _extract_contextual_heading(topic_groups[0][0], running_headers)
+            if first_h:
+                effective_source_title = first_h
 
     skills: list[TopicSkill] = []
     used_slugs: set[str] = set()
 
     for idx, ((grp_paras, cue_hint), full_topic_text) in enumerate(zip(topic_groups, topic_texts, strict=True)):
         keywords, bigrams = _extract_topic_keywords(topic_texts, idx, top_n=8)
-        title = _derive_topic_title(cue_hint, keywords, bigrams, idx)
+        visual_heading = _extract_contextual_heading(grp_paras, running_headers) if is_img else None
+        mem_hit = _match_naming_memory(memory, keywords)
 
-        base_slug = slugify(title, max_len=48) or f"topic-{idx + 1}"
+        if mem_hit and mem_hit.get("title"):
+            title = str(mem_hit["title"])
+        else:
+            title = _derive_topic_title(
+                cue_hint,
+                keywords,
+                bigrams,
+                idx,
+                visual_heading=visual_heading,
+            )
+
+        base_slug = (
+            slugify(str(mem_hit["slug"]), max_len=52)
+            if mem_hit and mem_hit.get("slug")
+            else (slugify(title, max_len=52) or f"topic-{idx + 1}")
+        )
         slug = base_slug
         suffix = 2
         while slug in used_slugs:
             slug = f"{base_slug}-{suffix}"
             suffix += 1
         used_slugs.add(slug)
+
+        # Always assign a context-relevant .md filename (never generic SKILL.md)
+        if mem_hit and mem_hit.get("filename") and mem_hit["filename"] != "SKILL.md":
+            filename = sanitize_skill_filename(str(mem_hit["filename"]))
+            if suffix > 2:
+                filename = f"{Path(filename).stem}-{suffix - 1}.md"
+        else:
+            filename = sanitize_skill_filename(f"{slug}.md")
 
         start_s = grp_paras[0][0]
         end_s = grp_paras[-1][1]
@@ -775,7 +1058,7 @@ def extract_skills(
 
         kw_preview = ", ".join(keywords[:5]) if keywords else title.lower()
         description = (
-            f"Apply {title} practices from '{result.metadata.title}'. "
+            f"Apply {title} practices from '{effective_source_title}'. "
             f"Covers {kw_preview}."
         )
 
@@ -794,6 +1077,7 @@ def extract_skills(
         excerpts = [
             {"start": round(p[0], 2), "ts": format_timestamp(p[0]), "text": p[2]}
             for p in grp_paras
+            if not _IMAGE_MARKER_LINE_RE.match(p[2].strip())
         ]
 
         skill = TopicSkill(
@@ -812,21 +1096,22 @@ def extract_skills(
             tools=tools,
             metrics=metrics,
             excerpts=excerpts,
+            filename=filename,
         )
         skill.markdown = _render_skill_markdown(
             skill,
-            source_title=result.metadata.title,
+            source_title=effective_source_title,
             source_url=source_url,
             channel=result.metadata.channel,
         )
         skills.append(skill)
 
     dur = result.metadata.duration_seconds
-    if dur is None and result.segments:
+    if dur is None and not is_img and result.segments:
         dur = result.segments[-1].end
 
     bundle = SkillBundle(
-        source_title=result.metadata.title,
+        source_title=effective_source_title,
         source_url=source_url,
         channel=result.metadata.channel,
         duration_formatted=format_timestamp(dur) if dur is not None else None,

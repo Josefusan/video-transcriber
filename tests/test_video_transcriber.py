@@ -32,6 +32,7 @@ from video_transcriber.ocr import _reconstruct_layout_blocks
 from video_transcriber.skills import (
     build_skill_bundle_zip,
     extract_skills,
+    record_naming_memory,
     write_skill_bundle,
 )
 from video_transcriber.sources import (
@@ -391,7 +392,8 @@ def test_web_app_routes_and_security(tmp_path: Path) -> None:
     assert code == 200
     bundle_data = json.loads(skills_post)
     assert bundle_data["skill_count"] >= 1
-    assert "SKILL.md" in bundle_data["index_markdown"]
+    assert ".md)" in bundle_data["index_markdown"]
+    assert "SKILL.md" not in bundle_data["index_markdown"]
 
     code, skills_zip = asyncio.run(asgi_req("GET", "/api/transcripts/web-ui-sample/skills/download"))
     assert code == 200
@@ -487,3 +489,48 @@ def test_image_ocr_layout_and_image_to_skills() -> None:
     assert bundle.skill_count == 2
     assert "Deliverability" in bundle.skills[0].title
     assert "Inference" in bundle.skills[1].title
+    # Contextual .md filenames (never generic SKILL.md)
+    assert bundle.skills[0].filename.endswith(".md")
+    assert bundle.skills[0].filename != "SKILL.md"
+    assert bundle.skills[1].filename != "SKILL.md"
+
+
+def test_contextual_auto_naming_strips_screenshot_names_and_uses_memory(tmp_path: Path) -> None:
+    meta = VideoMetadata(
+        source="screenshot-2026-12-29T01-54-49-1.png",
+        title="screenshot-2026-12-29T01-54-49-1 (+1 more)",
+        is_url=False,
+        extractor="image-ocr",
+    )
+    segs = [
+        TranscriptSegment(0.0, 1.0, "Image 1: screenshot-2026-12-29T01-54-49-1"),
+        TranscriptSegment(4.0, 7.0, "LEARN LINKEDIN OUTREACH IN 2027"),
+        TranscriptSegment(10.0, 14.0, "SECTION 02 Build a List of 500 Owners"),
+        TranscriptSegment(17.0, 22.0, "Open Sales Navigator and filter headcount 51 to 200 staff."),
+        TranscriptSegment(26.0, 27.0, "Image 2: screenshot-2026-12-29T01-54-58-2"),
+        TranscriptSegment(30.0, 33.0, "LEARN LINKEDIN OUTREACH IN 2027"),
+        TranscriptSegment(36.0, 40.0, "SECTION 08 Answer Him Within 5 Minutes"),
+        TranscriptSegment(43.0, 48.0, "Turn on LinkedIn notifications so you reply within 5 minutes."),
+    ]
+    res = TranscriptResult(metadata=meta, segments=segs, method="apple-vision-ocr", language="en")
+    mem_path = tmp_path / ".skill-naming-memory.json"
+
+    bundle = extract_skills(res, max_skills=0, memory_path=mem_path)
+    assert bundle.source_title == "Learn LinkedIn Outreach in 2027"
+    assert bundle.skill_count == 2
+    assert "screenshot" not in bundle.skills[0].filename
+    assert "screenshot" not in bundle.skills[1].filename
+    assert bundle.skills[0].filename == "build-a-list-of-500-owners.md"
+    assert bundle.skills[1].filename == "answer-him-within-5-minutes.md"
+
+    # Save user rename preference into naming memory and verify re-extraction honors it
+    record_naming_memory(
+        mem_path,
+        keywords=bundle.skills[0].keywords,
+        title="Sales Navigator 500-Owner List",
+        slug="sales-nav-500-owners",
+        filename="sales-nav-500-owners.md",
+    )
+    bundle2 = extract_skills(res, max_skills=0, memory_path=mem_path)
+    assert bundle2.skills[0].filename == "sales-nav-500-owners.md"
+    assert bundle2.skills[0].title == "Sales Navigator 500-Owner List"
