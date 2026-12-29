@@ -36,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model",
         default="base",
-        help="Faster-Whisper model size (e.g. tiny, base, small, medium, large-v3, distil-large-v3). Default: base.",
+        help="Faster-Whisper model size (e.g. tiny, base, small, turbo, distil-large-v3, medium, large-v3). Default: base.",
     )
     parser.add_argument(
         "-l",
@@ -65,18 +65,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--device",
         default="auto",
-        help="Faster-Whisper device ('auto', 'cpu', 'cuda'). Default: auto.",
+        help="Faster-Whisper device ('auto', 'mps', 'cuda', 'cpu'). Default: auto (MPS/CUDA if available).",
     )
     parser.add_argument(
         "--compute-type",
         default="auto",
-        help="Faster-Whisper compute type ('auto', 'int8', 'float16', 'float32'). Default: auto.",
+        help="Faster-Whisper compute type ('auto', 'float16', 'int8', 'float32'). Default: auto.",
     )
     parser.add_argument(
         "--beam-size",
         type=int,
-        default=5,
-        help="Beam size for Faster-Whisper decoding. Default: 5.",
+        default=2,
+        help="Beam size for Faster-Whisper decoding. Default: 2.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=8,
+        help="Batch size for BatchedInferencePipeline (set to 1 for sequential decoding). Default: 8.",
     )
     parser.add_argument(
         "--keep-audio",
@@ -122,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
             device=args.device,
             compute_type=args.compute_type,
             beam_size=args.beam_size,
+            batch_size=args.batch_size,
             keep_audio_dir=keep_audio_dir,
             log=log,
         )

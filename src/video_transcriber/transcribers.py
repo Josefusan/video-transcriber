@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import html
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import yt_dlp
@@ -22,6 +26,107 @@ from .sources import (
 )
 
 LogFn = Callable[[str], None]
+ProgressFn = Callable[[dict[str, Any]], None]
+SegmentFn = Callable[[TranscriptSegment], None]
+
+
+class TranscriptionCancelled(RuntimeError):
+    """Raised when a transcription job is cancelled by the caller."""
+
+
+# Keep the most recently loaded Faster-Whisper model warm in memory so repeat
+# runs skip multi-second disk/GPU weight loading.
+_MODEL_CACHE_LOCK = threading.Lock()
+_MODEL_CACHE_KEY: tuple[str, str, str] | None = None
+_MODEL_CACHE_INSTANCE: Any = None
+
+
+def detect_best_device() -> tuple[str, str]:
+    """Detect the fastest supported CTranslate2 device and compute type."""
+    try:
+        import ctranslate2
+
+        if ctranslate2.get_cuda_device_count() > 0:
+            return "cuda", "float16"
+    except Exception:
+        pass
+
+    try:
+        import ctranslate2
+
+        mps_types = ctranslate2.get_supported_compute_types("mps")
+        if mps_types:
+            return "mps", "float16" if "float16" in mps_types else next(iter(mps_types))
+    except Exception:
+        pass
+
+    return "cpu", "int8"
+
+
+def _resolve_device_and_compute(device: str, compute_type: str) -> tuple[str, str]:
+    if device == "auto":
+        resolved_device, default_compute = detect_best_device()
+    else:
+        resolved_device = device
+        default_compute = "int8" if resolved_device == "cpu" else "float16"
+
+    resolved_compute = default_compute if compute_type == "auto" else compute_type
+    # On Apple Silicon MPS, int8 resolves to float16 anyway; keep it explicit.
+    if resolved_device == "mps" and resolved_compute == "int8":
+        resolved_compute = "float16"
+    return resolved_device, resolved_compute
+
+
+def _get_whisper_model(
+    model_size: str,
+    device: str,
+    compute_type: str,
+    *,
+    log: LogFn | None = None,
+) -> tuple[Any, str, str]:
+    global _MODEL_CACHE_KEY, _MODEL_CACHE_INSTANCE
+    from faster_whisper import WhisperModel
+
+    resolved_device, resolved_compute = _resolve_device_and_compute(device, compute_type)
+    cpu_threads = max(1, os.cpu_count() or 4)
+    key = (model_size, resolved_device, resolved_compute)
+
+    with _MODEL_CACHE_LOCK:
+        if _MODEL_CACHE_KEY == key and _MODEL_CACHE_INSTANCE is not None:
+            if log:
+                log(f"Using cached Faster-Whisper model '{model_size}' ({resolved_device}/{resolved_compute}).")
+            return _MODEL_CACHE_INSTANCE, resolved_device, resolved_compute
+
+    if log:
+        log(f"Loading Faster-Whisper model '{model_size}' ({resolved_device}/{resolved_compute})...")
+
+    try:
+        model = WhisperModel(
+            model_size,
+            device=resolved_device,
+            compute_type=resolved_compute,
+            cpu_threads=cpu_threads,
+        )
+    except Exception as exc:
+        if device == "auto" and resolved_device != "cpu":
+            if log:
+                log(f"Hardware device '{resolved_device}' unavailable ({exc}); falling back to cpu/int8.")
+            resolved_device, resolved_compute = "cpu", "int8"
+            key = (model_size, resolved_device, resolved_compute)
+            model = WhisperModel(
+                model_size,
+                device=resolved_device,
+                compute_type=resolved_compute,
+                cpu_threads=cpu_threads,
+            )
+        else:
+            raise
+
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE_KEY = key
+        _MODEL_CACHE_INSTANCE = model
+
+    return model, resolved_device, resolved_compute
 
 
 def _clean_caption_text(text: str) -> str:
@@ -60,7 +165,6 @@ def fetch_youtube_transcript(
             selected = None
 
     if selected is None:
-        # Fall back to any available transcript (manual first, then generated)
         available = list(transcript_list)
         manual = [t for t in available if not t.is_generated]
         generated = [t for t in available if t.is_generated]
@@ -124,7 +228,6 @@ def _parse_vtt_or_srt(path: Path) -> list[TranscriptSegment]:
         text = _clean_caption_text(" ".join(text_lines))
         if not text or text == prev_text:
             continue
-        # Remove rolling-caption prefix duplication common in WebVTT
         if prev_text and text.startswith(prev_text):
             trimmed = text[len(prev_text) :].strip()
             if not trimmed:
@@ -207,51 +310,112 @@ def transcribe_with_whisper(
     language: str | None = None,
     device: str = "auto",
     compute_type: str = "auto",
-    beam_size: int = 5,
+    beam_size: int = 2,
+    batch_size: int = 8,
     log: LogFn | None = None,
+    on_progress: ProgressFn | None = None,
+    on_segment: SegmentFn | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[TranscriptSegment], str | None, float | None]:
-    from faster_whisper import WhisperModel
+    from faster_whisper import BatchedInferencePipeline
 
-    if device == "auto":
-        device = "cpu"
-    if compute_type == "auto":
-        compute_type = "int8" if device == "cpu" else "float16"
+    if cancel_event and cancel_event.is_set():
+        raise TranscriptionCancelled("Transcription cancelled.")
 
-    if log:
-        log(f"Loading Faster-Whisper model '{model_size}' ({device}/{compute_type})...")
-
-    model = WhisperModel(model_size, device=device, compute_type=compute_type)
-    audio = _decode_audio_ffmpeg(audio_path)
-    raw_segments, info = model.transcribe(
-        audio,
-        language=language,
-        beam_size=beam_size,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500},
+    model, resolved_device, resolved_compute = _get_whisper_model(
+        model_size,
+        device,
+        compute_type,
+        log=log,
     )
 
+    if cancel_event and cancel_event.is_set():
+        raise TranscriptionCancelled("Transcription cancelled.")
+
+    audio = _decode_audio_ffmpeg(audio_path)
+    audio_duration = len(audio) / 16000.0 if len(audio) > 0 else 0.0
+
+    use_batched = batch_size > 1 and audio_duration >= 15.0
+    t_start = time.perf_counter()
+
+    if use_batched:
+        pipeline = BatchedInferencePipeline(model=model)
+        raw_segments, info = pipeline.transcribe(
+            audio,
+            language=language,
+            batch_size=batch_size,
+            beam_size=beam_size,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+            condition_on_previous_text=False,
+        )
+    else:
+        raw_segments, info = model.transcribe(
+            audio,
+            language=language,
+            beam_size=beam_size,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+            condition_on_previous_text=False,
+        )
+
     detected_lang = getattr(info, "language", language)
-    duration = getattr(info, "duration", None)
+    duration = float(getattr(info, "duration", None) or audio_duration or 0.0)
     if log:
         dur_str = f" ({duration / 60:.1f} min)" if duration else ""
-        log(f"Transcribing audio{dur_str} [language={detected_lang}]...")
+        mode_tag = f"batched×{batch_size}" if use_batched else "sequential"
+        log(
+            f"Transcribing audio{dur_str} [language={detected_lang}, "
+            f"{resolved_device}/{resolved_compute}, {mode_tag}, beam={beam_size}]..."
+        )
 
     segments: list[TranscriptSegment] = []
-    last_reported_pct = -10
-    for seg in raw_segments:
-        text = re.sub(r"\s+", " ", seg.text).strip()
+    last_log_pct = -5
+    last_log_time = t_start
+
+    for raw_seg in raw_segments:
+        if cancel_event and cancel_event.is_set():
+            raise TranscriptionCancelled("Transcription cancelled.")
+
+        text = re.sub(r"\s+", " ", raw_seg.text).strip()
         if not text:
             continue
-        segments.append(
-            TranscriptSegment(start=float(seg.start), end=float(seg.end), text=text)
-        )
-        if log and duration and duration > 0:
-            pct = int((seg.end / duration) * 100)
-            if pct >= last_reported_pct + 10:
-                last_reported_pct = (pct // 10) * 10
-                log(f"  Whisper progress: {min(last_reported_pct, 100)}%")
 
-    return segments, detected_lang, float(duration) if duration is not None else None
+        seg = TranscriptSegment(start=float(raw_seg.start), end=float(raw_seg.end), text=text)
+        segments.append(seg)
+        if on_segment:
+            on_segment(seg)
+
+        now = time.perf_counter()
+        elapsed = max(0.05, now - t_start)
+        if duration > 0:
+            pct = min(99, max(1, int((seg.end / duration) * 100)))
+            speed_x = seg.end / elapsed if seg.end > 0 else 0.0
+            remaining_audio = max(0.0, duration - seg.end)
+            eta_seconds = (remaining_audio / speed_x) if speed_x > 0.05 else None
+
+            if on_progress:
+                on_progress(
+                    {
+                        "percent": pct,
+                        "elapsed_seconds": round(elapsed, 1),
+                        "eta_seconds": round(eta_seconds, 1) if eta_seconds is not None else None,
+                        "speed_x": round(speed_x, 1),
+                        "segment_count": len(segments),
+                    }
+                )
+
+            if log and (pct >= last_log_pct + 5 or (now - last_log_time) >= 4.0):
+                last_log_pct = pct
+                last_log_time = now
+                eta_str = f", ETA ~{int(eta_seconds)}s" if eta_seconds is not None else ""
+                log(f"  Whisper progress: {pct}% ({speed_x:.1f}x realtime{eta_str})")
+
+    total_elapsed = max(0.05, time.perf_counter() - t_start)
+    if log and duration > 0:
+        log(f"  Whisper progress: 100% ({duration / total_elapsed:.1f}x realtime, {total_elapsed:.1f}s)")
+
+    return segments, detected_lang, duration if duration > 0 else None
 
 
 def transcribe_video(
@@ -263,9 +427,13 @@ def transcribe_video(
     allow_auto_captions: bool = True,
     device: str = "auto",
     compute_type: str = "auto",
-    beam_size: int = 5,
+    beam_size: int = 2,
+    batch_size: int = 8,
     keep_audio_dir: Path | None = None,
     log: LogFn | None = None,
+    on_progress: ProgressFn | None = None,
+    on_segment: SegmentFn | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> TranscriptResult:
     """Transcribe any video URL or local media file.
 
@@ -278,6 +446,9 @@ def transcribe_video(
     if mode not in {"auto", "captions", "whisper"}:
         raise ValueError(f"Unsupported mode: {mode}")
 
+    if cancel_event and cancel_event.is_set():
+        raise TranscriptionCancelled("Transcription cancelled.")
+
     logger = log or (lambda msg: print(msg, file=sys.stderr))
     logger(f"Inspecting source: {source}")
     metadata: VideoMetadata = get_video_metadata(source)
@@ -285,6 +456,9 @@ def transcribe_video(
     if metadata.duration_seconds:
         mins, secs = divmod(int(metadata.duration_seconds), 60)
         logger(f"Duration: {mins}m {secs:02d}s")
+
+    if cancel_event and cancel_event.is_set():
+        raise TranscriptionCancelled("Transcription cancelled.")
 
     langs = [language] if language else None
 
@@ -344,6 +518,9 @@ def transcribe_video(
     if mode == "captions" and not metadata.is_url:
         raise RuntimeError("Captions mode is only supported for video URLs.")
 
+    if cancel_event and cancel_event.is_set():
+        raise TranscriptionCancelled("Transcription cancelled.")
+
     temp_dir = Path(tempfile.mkdtemp(prefix="vt-audio-"))
     try:
         work_dir = keep_audio_dir if keep_audio_dir else temp_dir
@@ -358,7 +535,11 @@ def transcribe_video(
             device=device,
             compute_type=compute_type,
             beam_size=beam_size,
+            batch_size=batch_size,
             log=logger,
+            on_progress=on_progress,
+            on_segment=on_segment,
+            cancel_event=cancel_event,
         )
         if metadata.duration_seconds is None and whisper_duration is not None:
             metadata.duration_seconds = whisper_duration

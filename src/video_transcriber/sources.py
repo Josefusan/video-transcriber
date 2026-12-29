@@ -142,29 +142,25 @@ def get_video_metadata(source: str) -> VideoMetadata:
 
 
 def prepare_audio(source: str, work_dir: Path) -> Path:
-    """Download or extract audio suitable for Whisper transcription."""
+    """Download or locate audio suitable for Whisper transcription without redundant transcoding."""
     work_dir.mkdir(parents=True, exist_ok=True)
 
     if is_url(source):
         out_template = str(work_dir / "audio.%(ext)s")
         ydl_opts = {
-            "format": "bestaudio/best",
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
             "outtmpl": out_template,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "128",
-                }
-            ],
+            "concurrent_fragment_downloads": 4,
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([source])
 
-        candidates = sorted(work_dir.glob("audio.*"))
+        candidates = sorted(
+            p for p in work_dir.glob("audio.*") if not p.name.endswith(".part")
+        )
         if not candidates:
             raise RuntimeError("yt-dlp finished but no audio file was produced.")
         return candidates[0]
@@ -172,24 +168,4 @@ def prepare_audio(source: str, work_dir: Path) -> Path:
     local_path = Path(source).expanduser().resolve()
     if not local_path.exists():
         raise FileNotFoundError(f"Local file not found: {local_path}")
-
-    wav_path = work_dir / f"{local_path.stem}.wav"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(local_path),
-            "-vn",
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            str(wav_path),
-        ],
-        capture_output=True,
-        check=True,
-    )
-    return wav_path
+    return local_path

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -33,8 +34,9 @@ from .formatters import (
     render_text,
     write_outputs,
 )
+from .models import TranscriptSegment
 from .sources import get_video_metadata, slugify
-from .transcribers import transcribe_video
+from .transcribers import TranscriptionCancelled, detect_best_device, transcribe_video
 
 _STATIC_DIR = Path(__file__).parent / "static"
 _SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
@@ -47,14 +49,18 @@ class JobState:
     source_label: str
     mode: str
     model: str
-    status: str = "queued"  # queued | running | completed | error
+    status: str = "queued"  # queued | running | completed | cancelled | error
     stage: str = "Queued"
     progress: int = 0
+    speed_x: float | None = None
+    eta_seconds: float | None = None
     logs: list[str] = field(default_factory=list)
+    live_segments: list[dict[str, Any]] = field(default_factory=list)
     slug: str | None = None
     error: str | None = None
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
     subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = field(
         default_factory=list
     )
@@ -68,7 +74,10 @@ class JobState:
             "status": self.status,
             "stage": self.stage,
             "progress": self.progress,
+            "speed_x": self.speed_x,
+            "eta_seconds": self.eta_seconds,
             "logs": list(self.logs),
+            "live_segments": list(self.live_segments[-50:]),
             "slug": self.slug,
             "error": self.error,
             "created_at": self.created_at,
@@ -144,7 +153,6 @@ def _list_saved_transcripts(transcripts_dir: Path) -> list[dict[str, Any]]:
             except Exception:
                 pass
 
-        # Fallback if only md/txt exists
         text = (txt_path if txt_path.exists() else md_path).read_text(encoding="utf-8")
         items.append(
             {
@@ -225,26 +233,28 @@ def _read_saved_transcript(transcripts_dir: Path, slug: str) -> dict[str, Any] |
 def _infer_stage_and_progress(message: str, current_progress: int) -> tuple[str | None, int]:
     lower = message.lower()
     if "inspecting source" in lower:
-        return "Inspecting source", max(current_progress, 8)
+        return "Inspecting source", max(current_progress, 6)
     if "checking youtube captions" in lower or "checking site subtitles" in lower:
-        return "Checking captions", max(current_progress, 18)
+        return "Checking captions", max(current_progress, 14)
     if "fetched" in lower and ("caption" in lower or "subtitle" in lower):
         return "Formatting transcript", max(current_progress, 88)
     if "downloading/extracting audio" in lower:
-        return "Downloading audio", max(current_progress, 24)
+        return "Downloading audio", max(current_progress, 18)
     if "audio ready" in lower:
-        return "Audio extracted", max(current_progress, 38)
+        return "Audio ready", max(current_progress, 28)
+    if "using cached faster-whisper" in lower:
+        return "Model cached (ready)", max(current_progress, 34)
     if "loading faster-whisper" in lower:
-        return "Loading Whisper model", max(current_progress, 44)
+        return "Loading Whisper model", max(current_progress, 32)
     if "transcribing audio" in lower:
-        return "Transcribing with Whisper", max(current_progress, 50)
+        return "Transcribing", max(current_progress, 36)
     match = _PROGRESS_RE.search(message)
     if match:
         pct = int(match.group(1))
-        mapped = 50 + int(pct * 0.45)
-        return f"Transcribing ({pct}%)", max(current_progress, min(mapped, 95))
+        mapped = 36 + int(pct * 0.60)
+        return f"Transcribing ({pct}%)", max(current_progress, min(mapped, 96))
     if "whisper transcription complete" in lower:
-        return "Saving files", max(current_progress, 96)
+        return "Saving files", max(current_progress, 97)
     return None, current_progress
 
 
@@ -252,13 +262,32 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
     base_dir = (transcripts_dir or (Path.cwd() / "transcripts")).expanduser().resolve()
     jobs: dict[str, JobState] = {}
     jobs_lock = threading.Lock()
+    best_device, best_compute = detect_best_device()
 
     async def index(_request: Request) -> Response:
         html_path = _STATIC_DIR / "index.html"
         return HTMLResponse(html_path.read_text(encoding="utf-8"))
 
     async def health(_request: Request) -> JSONResponse:
-        return JSONResponse({"status": "ok", "transcripts_dir": str(base_dir)})
+        return JSONResponse(
+            {
+                "status": "ok",
+                "transcripts_dir": str(base_dir),
+                "device": best_device,
+                "compute_type": best_compute,
+            }
+        )
+
+    async def capabilities(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "device": best_device,
+                "compute_type": best_compute,
+                "cpu_count": os.cpu_count() or 4,
+                "recommended_model": "turbo",
+                "models": ["tiny", "base", "small", "turbo", "distil-large-v3", "medium", "large-v3"],
+            }
+        )
 
     async def list_transcripts(_request: Request) -> JSONResponse:
         return JSONResponse({"items": _list_saved_transcripts(base_dir)})
@@ -321,12 +350,13 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         language: str | None,
         allow_auto_captions: bool,
         device: str,
+        batch_size: int,
         cleanup_dir: Path | None = None,
         override_title: str | None = None,
     ) -> None:
         job.status = "running"
         job.stage = "Starting"
-        job.progress = 5
+        job.progress = 4
         job.publish("state", job.snapshot())
 
         def on_log(msg: str) -> None:
@@ -341,8 +371,37 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                     "message": msg,
                     "stage": job.stage,
                     "progress": job.progress,
+                    "speed_x": job.speed_x,
+                    "eta_seconds": job.eta_seconds,
                 },
             )
+
+        def on_progress(info: dict[str, Any]) -> None:
+            pct = int(info.get("percent", 0))
+            job.progress = max(job.progress, min(96, 36 + int(pct * 0.60)))
+            job.speed_x = info.get("speed_x")
+            job.eta_seconds = info.get("eta_seconds")
+            job.stage = f"Transcribing ({pct}%)"
+            job.publish(
+                "progress",
+                {
+                    "stage": job.stage,
+                    "progress": job.progress,
+                    "whisper_percent": pct,
+                    "speed_x": job.speed_x,
+                    "eta_seconds": job.eta_seconds,
+                    "segment_count": info.get("segment_count"),
+                },
+            )
+
+        def on_segment(seg: TranscriptSegment) -> None:
+            item = {
+                "start": round(seg.start, 2),
+                "ts": format_timestamp(seg.start),
+                "text": seg.text,
+            }
+            job.live_segments.append(item)
+            job.publish("segment", {"segment": item})
 
         try:
             result = transcribe_video(
@@ -352,7 +411,11 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                 language=language or None,
                 allow_auto_captions=allow_auto_captions,
                 device=device,
+                batch_size=batch_size,
                 log=on_log,
+                on_progress=on_progress,
+                on_segment=on_segment,
+                cancel_event=job.cancel_event,
             )
             if override_title:
                 result.metadata.title = override_title
@@ -368,6 +431,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             job.status = "completed"
             job.stage = "Completed"
             job.progress = 100
+            job.eta_seconds = 0
             job.finished_at = time.time()
             job.logs.append(f"Saved transcript to {out_dir}")
             job.publish(
@@ -400,6 +464,12 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                     },
                 },
             )
+        except TranscriptionCancelled:
+            job.status = "cancelled"
+            job.stage = "Cancelled"
+            job.finished_at = time.time()
+            job.logs.append("Transcription cancelled by user.")
+            job.publish("cancelled", job.snapshot())
         except Exception as exc:
             job.status = "error"
             job.stage = "Failed"
@@ -438,10 +508,11 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             mode = str(form.get("mode") or "whisper")
             if mode == "captions":
                 mode = "whisper"
-            model_size = str(form.get("model") or "base")
+            model_size = str(form.get("model") or "turbo")
             language = str(form.get("language") or "").strip() or None
             allow_auto_captions = str(form.get("allow_auto_captions", "true")).lower() != "false"
             device = str(form.get("device") or "auto")
+            batch_size = int(form.get("batch_size") or 8)
         else:
             body = await request.json()
             source = str(body.get("source") or "").strip()
@@ -452,10 +523,11 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                 )
             source_label = source
             mode = str(body.get("mode") or "auto")
-            model_size = str(body.get("model") or "base")
+            model_size = str(body.get("model") or "turbo")
             language = str(body.get("language") or "").strip() or None
             allow_auto_captions = bool(body.get("allow_auto_captions", True))
             device = str(body.get("device") or "auto")
+            batch_size = int(body.get("batch_size") or 8)
 
         if mode not in {"auto", "captions", "whisper"}:
             if cleanup_dir:
@@ -476,6 +548,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                 "language": language,
                 "allow_auto_captions": allow_auto_captions,
                 "device": device,
+                "batch_size": max(1, min(batch_size, 32)),
                 "cleanup_dir": cleanup_dir,
                 "override_title": override_title,
             },
@@ -492,6 +565,20 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
             return JSONResponse({"error": "Job not found"}, status_code=404)
         return JSONResponse(job.snapshot())
 
+    async def cancel_job(request: Request) -> JSONResponse:
+        job_id = request.path_params["job_id"]
+        with jobs_lock:
+            job = jobs.get(job_id)
+        if job is None:
+            return JSONResponse({"error": "Job not found"}, status_code=404)
+        if job.status in {"completed", "cancelled", "error"}:
+            return JSONResponse(job.snapshot())
+        job.cancel_event.set()
+        job.stage = "Cancelling…"
+        job.logs.append("Cancellation requested...")
+        job.publish("log", {"message": "Cancellation requested...", "stage": job.stage, "progress": job.progress})
+        return JSONResponse(job.snapshot())
+
     async def job_events(request: Request) -> Response:
         job_id = request.path_params["job_id"]
         with jobs_lock:
@@ -505,9 +592,8 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
 
         async def event_stream():
             try:
-                # Immediately emit current snapshot
                 yield f"data: {json.dumps({'type': 'state', **job.snapshot()})}\n\n"
-                if job.status in {"completed", "error"}:
+                if job.status in {"completed", "cancelled", "error"}:
                     if job.status == "completed" and job.slug:
                         item = _read_saved_transcript(base_dir, job.slug)
                         yield f"data: {json.dumps({'type': 'complete', **job.snapshot(), 'transcript': item})}\n\n"
@@ -519,7 +605,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
                     try:
                         event = await asyncio.wait_for(queue.get(), timeout=15.0)
                         yield f"data: {json.dumps(event)}\n\n"
-                        if event.get("type") in {"complete", "error"}:
+                        if event.get("type") in {"complete", "cancelled", "error"}:
                             break
                     except TimeoutError:
                         yield ": keepalive\n\n"
@@ -542,6 +628,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
     routes = [
         Route("/", index, methods=["GET"]),
         Route("/api/health", health, methods=["GET"]),
+        Route("/api/capabilities", capabilities, methods=["GET"]),
         Route("/api/transcripts", list_transcripts, methods=["GET"]),
         Route("/api/transcripts/{slug}", get_transcript, methods=["GET"]),
         Route("/api/transcripts/{slug}", delete_transcript, methods=["DELETE"]),
@@ -549,6 +636,7 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         Route("/api/inspect", inspect_source, methods=["POST"]),
         Route("/api/jobs", create_job, methods=["POST"]),
         Route("/api/jobs/{job_id}", get_job, methods=["GET"]),
+        Route("/api/jobs/{job_id}/cancel", cancel_job, methods=["POST"]),
         Route("/api/jobs/{job_id}/events", job_events, methods=["GET"]),
     ]
     return Starlette(routes=routes)

@@ -251,6 +251,12 @@ def test_web_app_routes_and_security(tmp_path: Path) -> None:
     assert code == 200
     assert b"Video Transcriber" in html
 
+    code, caps_body = asyncio.run(asgi_get("/api/capabilities"))
+    assert code == 200
+    caps = json.loads(caps_body)
+    assert caps["device"] in {"cpu", "mps", "cuda"}
+    assert "turbo" in caps["models"]
+
     code, body = asyncio.run(asgi_get("/api/transcripts"))
     assert code == 200
     items = json.loads(body)["items"]

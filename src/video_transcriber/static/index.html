@@ -163,7 +163,7 @@
         <div class="leading-tight">
           <div class="flex items-center gap-2">
             <span class="font-semibold text-sm tracking-tight">Video Transcriber</span>
-            <span class="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-mono font-medium bg-zinc-200/80 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400">LOCAL</span>
+            <span id="hw-badge" class="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-mono font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">LOCAL</span>
           </div>
           <p class="hidden md:block text-[11px] text-zinc-500 dark:text-zinc-400">YouTube · MP4 · 1,000+ sites · Faster-Whisper</p>
         </div>
@@ -329,6 +329,14 @@
                   </svg>
                   <span id="btn-transcribe-label">Transcribe</span>
                 </button>
+                <button
+                  id="btn-cancel"
+                  type="button"
+                  onclick="cancelActiveJob()"
+                  class="hidden b-press h-11 px-3.5 rounded-xl text-xs font-medium border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/60 cursor-pointer whitespace-nowrap"
+                >
+                  Cancel
+                </button>
               </div>
             </div>
 
@@ -382,16 +390,32 @@
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-[11px] font-medium text-zinc-400">Whisper Model</span>
               <div class="inline-flex flex-wrap items-center gap-1" id="model-pills">
-                <button type="button" data-model="tiny" onclick="setModel('tiny')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer">tiny</button>
-                <button type="button" data-model="base" onclick="setModel('base')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer">base</button>
-                <button type="button" data-model="small" onclick="setModel('small')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer">small</button>
-                <button type="button" data-model="medium" onclick="setModel('medium')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer">medium</button>
-                <button type="button" data-model="large-v3" onclick="setModel('large-v3')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer">large-v3</button>
+                <button type="button" data-model="tiny" onclick="setModel('tiny')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer" title="Fastest, lowest accuracy">tiny</button>
+                <button type="button" data-model="base" onclick="setModel('base')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer" title="Very fast, good quality">base</button>
+                <button type="button" data-model="small" onclick="setModel('small')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer" title="Balanced speed and accuracy">small</button>
+                <button type="button" data-model="turbo" onclick="setModel('turbo')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer" title="large-v3-turbo: large-v3 quality at 6x-8x speed (Recommended)">turbo ⚡</button>
+                <button type="button" data-model="distil-large-v3" onclick="setModel('distil-large-v3')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer" title="Fast English distilled large-v3">distil-large-v3</button>
+                <button type="button" data-model="medium" onclick="setModel('medium')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer" title="High accuracy, slower">medium</button>
+                <button type="button" data-model="large-v3" onclick="setModel('large-v3')" class="b-press px-2.5 py-1 rounded-lg text-[11px] font-mono border cursor-pointer" title="Maximum accuracy, slowest">large-v3</button>
               </div>
             </div>
 
             <!-- Right Parameter Controls -->
-            <div class="flex flex-wrap items-center gap-4">
+            <div class="flex flex-wrap items-center gap-3.5">
+              <!-- Device -->
+              <label class="inline-flex items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                <span>Device</span>
+                <select
+                  id="device-select"
+                  onchange="playSfx('tick')"
+                  class="h-7 px-2 rounded-lg text-[11px] font-mono bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-600 cursor-pointer"
+                >
+                  <option value="auto" selected>auto</option>
+                  <option value="mps">mps (GPU)</option>
+                  <option value="cpu">cpu</option>
+                </select>
+              </label>
+
               <!-- Language -->
               <label class="inline-flex items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
                 <span>Lang</span>
@@ -427,10 +451,18 @@
             <div class="flex items-center gap-2">
               <span class="w-2 h-2 rounded-full bg-emerald-400" id="console-status-dot"></span>
               <span id="console-title">Engine Console</span>
+              <span id="console-telemetry" class="text-emerald-400"></span>
             </div>
-            <button type="button" onclick="toggleConsoleDrawer(false)" class="hover:text-white cursor-pointer">Hide</button>
+            <div class="flex items-center gap-3">
+              <button id="console-cancel-btn" type="button" onclick="cancelActiveJob()" class="hidden text-rose-400 hover:text-rose-300 cursor-pointer">Cancel job</button>
+              <button type="button" onclick="toggleConsoleDrawer(false)" class="hover:text-white cursor-pointer">Hide</button>
+            </div>
           </div>
-          <pre id="console-logs" class="px-4 py-3 text-[11px] leading-relaxed font-mono max-h-44 overflow-y-auto whitespace-pre-wrap text-zinc-300"></pre>
+          <pre id="console-logs" class="px-4 py-3 text-[11px] leading-relaxed font-mono max-h-40 overflow-y-auto whitespace-pre-wrap text-zinc-300"></pre>
+          <div id="live-stream-box" class="hidden border-t border-zinc-800/80 px-4 py-2.5 bg-zinc-900/60">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1">Live Transcript Stream</div>
+            <div id="live-stream-text" class="text-xs leading-relaxed text-zinc-200 max-h-24 overflow-y-auto space-y-1"></div>
+          </div>
         </div>
       </section>
 
@@ -836,6 +868,22 @@
     }
 
     // ---------- Start Transcription Job ----------
+    function formatTelemetry(speedX, etaSec) {
+      const parts = [];
+      if (speedX !== null && speedX !== undefined && speedX > 0) parts.push(`${speedX}x RT`);
+      if (etaSec !== null && etaSec !== undefined && etaSec > 0) parts.push(`~${Math.ceil(etaSec)}s left`);
+      return parts.join(' · ');
+    }
+
+    async function cancelActiveJob() {
+      if (!state.activeJobId) return;
+      playSfx('tick');
+      try {
+        await fetch(`/api/jobs/${state.activeJobId}/cancel`, { method: 'POST' });
+        showToast('Cancelling job…');
+      } catch {}
+    }
+
     async function startTranscription() {
       if (state.activeJobId) {
         showToast('A transcription is already running.');
@@ -843,12 +891,16 @@
       }
 
       const language = document.getElementById('language-input').value.trim();
+      const device = document.getElementById('device-select').value;
       let res;
 
       try {
         playSfx('tick');
         setBusy(true);
         document.getElementById('console-logs').textContent = '';
+        document.getElementById('console-telemetry').textContent = '';
+        document.getElementById('live-stream-text').innerHTML = '';
+        document.getElementById('live-stream-box').classList.add('hidden');
         toggleConsoleDrawer(true);
         updateIsland({ label: 'Starting job…', status: 'running', progress: 6, meta: state.model });
 
@@ -859,6 +911,7 @@
           fd.append('mode', state.mode === 'captions' ? 'whisper' : state.mode);
           fd.append('model', state.model);
           fd.append('language', language);
+          fd.append('device', device);
           fd.append('allow_auto_captions', String(state.allowAutoCaptions));
           res = await fetch('/api/jobs', { method: 'POST', body: fd });
         } else {
@@ -872,6 +925,7 @@
               mode: state.mode,
               model: state.model,
               language: language || null,
+              device,
               allow_auto_captions: state.allowAutoCaptions,
             }),
           });
@@ -890,6 +944,17 @@
       }
     }
 
+    function appendLiveSegment(seg) {
+      if (!seg || !seg.text) return;
+      const box = document.getElementById('live-stream-box');
+      const wrap = document.getElementById('live-stream-text');
+      box.classList.remove('hidden');
+      const row = document.createElement('div');
+      row.innerHTML = `<span class="font-mono text-[10px] text-zinc-500 mr-2">[${escapeHtml(seg.ts || '00:00')}]</span><span>${escapeHtml(seg.text)}</span>`;
+      wrap.appendChild(row);
+      wrap.scrollTop = wrap.scrollHeight;
+    }
+
     function subscribeToJob(jobId) {
       if (state.eventSource) state.eventSource.close();
       const es = new EventSource(`/api/jobs/${jobId}/events`);
@@ -899,20 +964,35 @@
         const msg = JSON.parse(ev.data);
         if (msg.type === 'state') {
           document.getElementById('console-logs').textContent = (msg.logs || []).join('\n');
+          const tel = formatTelemetry(msg.speed_x, msg.eta_seconds);
+          document.getElementById('console-telemetry').textContent = tel ? `· ${tel}` : '';
           updateIsland({
             label: msg.stage || 'Running',
             status: msg.status === 'error' ? 'error' : msg.status === 'completed' ? 'idle' : 'running',
             progress: msg.progress || 8,
-            meta: `${msg.progress || 0}%`,
+            meta: tel || `${msg.progress || 0}%`,
           });
         } else if (msg.type === 'log') {
           appendConsoleLog(msg.message);
+          const tel = formatTelemetry(msg.speed_x, msg.eta_seconds);
+          if (tel) document.getElementById('console-telemetry').textContent = `· ${tel}`;
           updateIsland({
             label: msg.stage || 'Working…',
             status: 'running',
             progress: msg.progress || 20,
-            meta: `${msg.progress || 0}%`,
+            meta: tel || `${msg.progress || 0}%`,
           });
+        } else if (msg.type === 'progress') {
+          const tel = formatTelemetry(msg.speed_x, msg.eta_seconds);
+          document.getElementById('console-telemetry').textContent = tel ? `· ${tel}` : '';
+          updateIsland({
+            label: msg.stage || 'Transcribing…',
+            status: 'running',
+            progress: msg.progress || 40,
+            meta: tel || `${msg.progress || 0}%`,
+          });
+        } else if (msg.type === 'segment') {
+          appendLiveSegment(msg.segment);
         } else if (msg.type === 'complete') {
           es.close();
           state.eventSource = null;
@@ -926,6 +1006,18 @@
           } else if (msg.slug) {
             await openTranscript(msg.slug);
           }
+          updateIsland({
+            label: 'Ready · Local Engine',
+            status: 'idle',
+            meta: `${state.library.length} saved`,
+          });
+        } else if (msg.type === 'cancelled') {
+          es.close();
+          state.eventSource = null;
+          state.activeJobId = null;
+          setBusy(false);
+          appendConsoleLog('Job cancelled.');
+          showToast('Transcription cancelled');
           updateIsland({
             label: 'Ready · Local Engine',
             status: 'idle',
@@ -962,6 +1054,8 @@
       document.getElementById('btn-transcribe').disabled = busy;
       document.getElementById('btn-transcribe-file').disabled = busy || !state.selectedFile;
       document.getElementById('btn-transcribe-label').textContent = busy ? 'Working…' : 'Transcribe';
+      document.getElementById('btn-cancel').classList.toggle('hidden', !busy);
+      document.getElementById('console-cancel-btn').classList.toggle('hidden', !busy);
       const dot = document.getElementById('console-status-dot');
       dot.className = busy
         ? 'w-2 h-2 rounded-full bg-amber-400 animate-pulse'
@@ -1263,12 +1357,27 @@
     window.addEventListener('resize', syncAllSegments);
 
     // ---------- Boot ----------
+    async function loadCapabilities() {
+      try {
+        const res = await fetch('/api/capabilities');
+        const cap = await res.json();
+        const badge = document.getElementById('hw-badge');
+        if (cap.device === 'mps') {
+          badge.textContent = 'APPLE MPS GPU';
+        } else if (cap.device === 'cuda') {
+          badge.textContent = 'CUDA GPU';
+        } else {
+          badge.textContent = `CPU · ${cap.cpu_count || 4}T`;
+        }
+      } catch {}
+    }
+
     async function boot() {
       initTheme();
       initDropzone();
-      setModel('base');
+      setModel('turbo');
       requestAnimationFrame(syncAllSegments);
-      await refreshLibrary(false);
+      await Promise.all([loadCapabilities(), refreshLibrary(false)]);
       if (state.library.length > 0) {
         await openTranscript(state.library[0].slug);
       }
