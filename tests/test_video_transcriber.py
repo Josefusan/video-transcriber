@@ -756,3 +756,88 @@ def test_web_password_protection(tmp_path: Path) -> None:
         )
     )
     assert code == 200
+
+
+def test_instagram_reel_parsing_and_embed_extractor() -> None:
+    from video_transcriber.sources import (
+        _parse_instagram_embed_html,
+        extract_instagram_shortcode,
+        is_instagram_url,
+        normalize_instagram_url,
+    )
+
+    urls = [
+        ("https://www.instagram.com/reel/C8abc123XYZ/?igsh=foo", "C8abc123XYZ"),
+        ("https://instagram.com/reels/D9xyz_98765/", "D9xyz_98765"),
+        ("https://www.instagram.com/creator_handle/reel/A1b2C3d4E5/", "A1b2C3d4E5"),
+        ("https://instagr.am/p/Z9y8X7w6V5/", "Z9y8X7w6V5"),
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQ", None),
+    ]
+    for url, expected in urls:
+        assert extract_instagram_shortcode(url) == expected
+        assert is_instagram_url(url) is (expected is not None)
+
+    assert (
+        normalize_instagram_url("https://m.instagram.com/reels/C8abc123XYZ/?utm_source=ig_web")
+        == "https://www.instagram.com/reel/C8abc123XYZ/"
+    )
+
+    fake_embed = (
+        '<html><script>{"video_url":"https:\\/\\/scontent.cdninstagram.com\\/v\\/reel.mp4?efg=1\\u0026oe=2",'
+        '"username":"demo_creator","video_duration":34.5}</script>'
+        '<div class="Caption">How to scale cold email in 2027</div></html>'
+    )
+    parsed = _parse_instagram_embed_html(fake_embed, "C8abc123XYZ")
+    assert parsed is not None
+    assert parsed["video_url"] == "https://scontent.cdninstagram.com/v/reel.mp4?efg=1&oe=2"
+    assert parsed["channel"] == "@demo_creator"
+    assert parsed["duration_seconds"] == 34.5
+    assert "cold email" in parsed["title"].lower()
+
+
+def test_cloud_stt_fallback_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from video_transcriber import transcribers
+
+    audio_file = tmp_path / "reel.mp4"
+    audio_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+    monkeypatch.setattr(transcribers, "_has_local_whisper", lambda: False)
+    for k in ("GROQ_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Helpful error when no cloud STT key is configured
+    with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
+        transcribers.transcribe_with_whisper(audio_file)
+
+    # When GROQ_API_KEY is set, dispatches to Groq Whisper endpoint cleanly
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+    assert transcribers.detect_cloud_stt_provider() == "groq"
+
+    class _FakeResp:
+        ok = True
+        status_code = 200
+
+        def json(self):
+            return {
+                "language": "en",
+                "duration": 12.5,
+                "segments": [
+                    {"start": 0.0, "end": 5.5, "text": "Here is the Instagram Reel hook."},
+                    {"start": 5.5, "end": 12.5, "text": "Follow these three steps."},
+                ],
+            }
+
+    captured: dict[str, object] = {}
+
+    def _fake_post(url, headers=None, data=None, files=None, timeout=None):
+        captured["url"] = url
+        captured["model"] = (data or {}).get("model")
+        return _FakeResp()
+
+    monkeypatch.setattr(transcribers.requests, "post", _fake_post)
+    segs, lang, dur = transcribers.transcribe_with_whisper(audio_file)
+    assert captured["url"] == "https://api.groq.com/openai/v1/audio/transcriptions"
+    assert len(segs) == 2
+    assert segs[0].text == "Here is the Instagram Reel hook."
+    assert lang == "en"
+    assert dur == 12.5

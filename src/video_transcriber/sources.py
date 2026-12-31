@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import base64
+import html
 import json
+import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import requests
 import yt_dlp
 
 from .models import VideoMetadata
@@ -19,6 +24,24 @@ _YOUTUBE_HOSTS = {
     "youtu.be",
     "www.youtu.be",
 }
+
+_INSTAGRAM_HOSTS = {
+    "instagram.com",
+    "www.instagram.com",
+    "m.instagram.com",
+    "instagr.am",
+    "www.instagr.am",
+}
+
+_INSTAGRAM_PATH_RE = re.compile(
+    r"^/(?:[^/]+/)?(?:reels?|p|tv)/([A-Za-z0-9_-]{5,32})(?:/|$)",
+    re.IGNORECASE,
+)
+
+_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 _DIRECT_MEDIA_EXTS = {
     ".mp4",
@@ -109,6 +132,195 @@ def extract_youtube_id(url: str) -> str | None:
     return None
 
 
+def extract_instagram_shortcode(url: str) -> str | None:
+    parsed = urlparse(url.strip())
+    host = parsed.netloc.lower().split(":")[0]
+    if host not in _INSTAGRAM_HOSTS:
+        return None
+    m = _INSTAGRAM_PATH_RE.match(parsed.path or "")
+    return m.group(1) if m else None
+
+
+def is_instagram_url(url: str) -> bool:
+    return extract_instagram_shortcode(url) is not None
+
+
+def normalize_instagram_url(url: str) -> str:
+    code = extract_instagram_shortcode(url)
+    if not code:
+        return url.strip()
+    return f"https://www.instagram.com/reel/{code}/"
+
+
+def _resolve_cookiefile(work_dir: Path | None = None) -> tuple[str | None, Path | None]:
+    """Optional Netscape cookie file from YT_DLP_COOKIES_FILE or IG_COOKIES_B64 / YT_DLP_COOKIES_B64."""
+    path_env = (os.environ.get("YT_DLP_COOKIES_FILE") or "").strip()
+    if path_env and Path(path_env).expanduser().is_file():
+        return str(Path(path_env).expanduser()), None
+
+    b64_val = (
+        os.environ.get("IG_COOKIES_B64")
+        or os.environ.get("YT_DLP_COOKIES_B64")
+        or ""
+    ).strip()
+    if not b64_val:
+        return None, None
+    try:
+        raw = base64.b64decode(b64_val)
+        target_dir = work_dir or Path("/tmp")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        cookie_path = target_dir / f".vt-cookies-{os.getpid()}.txt"
+        cookie_path.write_bytes(raw)
+        return str(cookie_path), cookie_path
+    except Exception:
+        return None, None
+
+
+def _parse_instagram_embed_html(page_html: str, shortcode: str) -> dict[str, Any] | None:
+    """Extract direct video URL, title/caption, and handle from Instagram embed HTML."""
+    video_url: str | None = None
+
+    # Pattern 1: JSON-escaped "video_url":"https:\/\/..."
+    m_json = re.search(r'"video_url"\s*:\s*"((?:\\.|[^"\\])+)"', page_html)
+    if m_json:
+        try:
+            video_url = json.loads(f'"{m_json.group(1)}"')
+        except Exception:
+            video_url = m_json.group(1).replace("\\/", "/").replace("\\u0026", "&")
+
+    # Pattern 2: <video ... src="..."> or <source src="...">
+    if not video_url:
+        m_tag = re.search(
+            r'<(?:video|source)[^>]+src=["\']([^"\']+\.mp4[^"\']*)["\']',
+            page_html,
+            re.IGNORECASE,
+        )
+        if m_tag:
+            video_url = html.unescape(m_tag.group(1))
+
+    if not video_url or not video_url.startswith("http"):
+        return None
+
+    username: str | None = None
+    m_user = re.search(r'"username"\s*:\s*"([A-Za-z0-9._]+)"', page_html)
+    if m_user:
+        username = m_user.group(1)
+
+    caption: str | None = None
+    m_cap = re.search(r'class="Caption"[^>]*>(.*?)</div>', page_html, re.DOTALL | re.IGNORECASE)
+    if m_cap:
+        text = re.sub(r"<[^>]+>", " ", m_cap.group(1))
+        text = html.unescape(re.sub(r"\s+", " ", text)).strip()
+        if text:
+            caption = text
+    if not caption:
+        m_edge = re.search(
+            r'"edge_media_to_caption"\s*:\s*\{"edges"\s*:\s*\[\{"node"\s*:\s*\{"text"\s*:\s*"((?:\\.|[^"\\])+)"',
+            page_html,
+        )
+        if m_edge:
+            try:
+                caption = json.loads(f'"{m_edge.group(1)}"').strip()
+            except Exception:
+                pass
+
+    title = (caption.splitlines()[0][:110].strip() if caption else "") or (
+        f"Instagram Reel by @{username}" if username else f"Instagram Reel {shortcode}"
+    )
+
+    duration: float | None = None
+    m_dur = re.search(r'"video_duration"\s*:\s*([0-9]+(?:\.[0-9]+)?)', page_html)
+    if m_dur:
+        try:
+            duration = float(m_dur.group(1))
+        except ValueError:
+            pass
+
+    return {
+        "video_url": video_url,
+        "title": title,
+        "channel": f"@{username}" if username else "Instagram",
+        "duration_seconds": duration,
+        "video_id": shortcode,
+        "webpage_url": f"https://www.instagram.com/reel/{shortcode}/",
+    }
+
+
+def _extract_instagram_public_info(url: str) -> dict[str, Any] | None:
+    """Cookie-free public fallback for Instagram Reels via GraphQL and Embed endpoints."""
+    shortcode = extract_instagram_shortcode(url)
+    if not shortcode:
+        return None
+
+    headers = {
+        "User-Agent": _BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    # 1. Public captioned embed page (most resilient across cloud IPs)
+    for embed_url in (
+        f"https://www.instagram.com/reel/{shortcode}/embed/captioned/",
+        f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
+    ):
+        try:
+            resp = requests.get(embed_url, headers=headers, timeout=15)
+            if resp.ok and resp.text:
+                parsed = _parse_instagram_embed_html(resp.text, shortcode)
+                if parsed:
+                    return parsed
+        except Exception:
+            continue
+
+    # 2. Public Instagram web GraphQL query
+    try:
+        gql_headers = {
+            "User-Agent": _BROWSER_UA,
+            "X-IG-App-ID": "936619743392459",
+            "X-ASBD-ID": "129477",
+            "X-CSRFToken": "missing",
+            "Referer": f"https://www.instagram.com/reel/{shortcode}/",
+        }
+        resp = requests.post(
+            "https://www.instagram.com/graphql/query",
+            headers=gql_headers,
+            data={
+                "variables": json.dumps({"shortcode": shortcode}),
+                "doc_id": "8845758582119845",
+            },
+            timeout=15,
+        )
+        if resp.ok:
+            payload = resp.json()
+            media = (payload.get("data") or {}).get("xdt_shortcode_media") or {}
+            video_url = media.get("video_url")
+            if video_url:
+                owner = (media.get("owner") or {}).get("username")
+                edges = ((media.get("edge_media_to_caption") or {}).get("edges") or [])
+                cap = ""
+                if edges and isinstance(edges[0], dict):
+                    cap = str(((edges[0].get("node") or {}).get("text")) or "").strip()
+                title = (cap.splitlines()[0][:110].strip() if cap else "") or (
+                    f"Instagram Reel by @{owner}" if owner else f"Instagram Reel {shortcode}"
+                )
+                return {
+                    "video_url": video_url,
+                    "title": title,
+                    "channel": f"@{owner}" if owner else "Instagram",
+                    "duration_seconds": (
+                        float(media["video_duration"])
+                        if media.get("video_duration") is not None
+                        else None
+                    ),
+                    "video_id": shortcode,
+                    "webpage_url": f"https://www.instagram.com/reel/{shortcode}/",
+                }
+    except Exception:
+        pass
+
+    return None
+
+
 def slugify(text: str, max_len: int = 80) -> str:
     cleaned = re.sub(r"[^\w\s-]", "", text, flags=re.ASCII).strip().lower()
     cleaned = re.sub(r"[-\s]+", "-", cleaned)
@@ -174,13 +386,44 @@ def get_video_metadata(source: str) -> VideoMetadata:
             extractor="local",
         )
 
-    ydl_opts = {
+    norm_source = normalize_instagram_url(source) if is_instagram_url(source) else source
+    cookiefile, temp_cookie = _resolve_cookiefile()
+    ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "http_headers": {"User-Agent": _BROWSER_UA},
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(source, download=False)
+    if cookiefile:
+        ydl_opts["cookiefile"] = cookiefile
+
+    try:
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(norm_source, download=False)
+        except Exception as ydl_exc:
+            if is_instagram_url(norm_source):
+                ig_info = _extract_instagram_public_info(norm_source)
+                if ig_info:
+                    return VideoMetadata(
+                        source=norm_source,
+                        title=ig_info["title"],
+                        is_url=True,
+                        channel=ig_info.get("channel"),
+                        duration_seconds=ig_info.get("duration_seconds"),
+                        video_id=ig_info.get("video_id"),
+                        extractor="Instagram",
+                        webpage_url=ig_info.get("webpage_url") or norm_source,
+                    )
+                raise RuntimeError(
+                    "Instagram blocked extraction for this Reel (login or rate-limit wall). "
+                    "Make sure the Reel is public, or set IG_COOKIES_B64 in environment variables. "
+                    f"(yt-dlp: {ydl_exc})"
+                ) from ydl_exc
+            raise
+    finally:
+        if temp_cookie and temp_cookie.exists():
+            temp_cookie.unlink(missing_ok=True)
 
     upload_date = info.get("upload_date")
     if upload_date and len(upload_date) == 8:
@@ -188,15 +431,15 @@ def get_video_metadata(source: str) -> VideoMetadata:
 
     channel = (info.get("channel") or info.get("uploader") or "").strip() or None
     return VideoMetadata(
-        source=source,
+        source=norm_source,
         title=(info.get("title") or "Untitled Video").strip(),
         is_url=True,
         channel=channel,
         duration_seconds=float(info["duration"]) if info.get("duration") is not None else None,
         upload_date=upload_date,
-        video_id=info.get("id") or extract_youtube_id(source),
+        video_id=info.get("id") or extract_youtube_id(norm_source) or extract_instagram_shortcode(norm_source),
         extractor=info.get("extractor_key") or info.get("extractor"),
-        webpage_url=info.get("webpage_url") or source,
+        webpage_url=info.get("webpage_url") or norm_source,
     )
 
 
@@ -205,17 +448,60 @@ def prepare_audio(source: str, work_dir: Path, *, copy_local: bool = False) -> P
     work_dir.mkdir(parents=True, exist_ok=True)
 
     if is_url(source):
+        norm_source = normalize_instagram_url(source) if is_instagram_url(source) else source
         out_template = str(work_dir / "audio.%(ext)s")
-        ydl_opts = {
-            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+        has_ffmpeg = bool(shutil.which("ffmpeg"))
+        # Without ffmpeg (e.g., Vercel serverless), request a single progressive audio/mp4 stream
+        # so yt-dlp never fails trying to mux separate video + audio tracks.
+        fmt_selector = (
+            "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"
+            if has_ffmpeg
+            else "bestaudio[ext=m4a]/best[ext=mp4]/bestaudio[ext=webm]/best"
+        )
+        cookiefile, temp_cookie = _resolve_cookiefile(work_dir)
+        ydl_opts: dict[str, Any] = {
+            "format": fmt_selector,
             "outtmpl": out_template,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "concurrent_fragment_downloads": 4,
+            "http_headers": {"User-Agent": _BROWSER_UA},
         }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([source])
+        if cookiefile:
+            ydl_opts["cookiefile"] = cookiefile
+
+        try:
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([norm_source])
+            except Exception as ydl_exc:
+                if is_instagram_url(norm_source):
+                    ig_info = _extract_instagram_public_info(norm_source)
+                    if ig_info and ig_info.get("video_url"):
+                        dest = work_dir / "audio.mp4"
+                        with requests.get(
+                            ig_info["video_url"],
+                            headers={"User-Agent": _BROWSER_UA, "Referer": "https://www.instagram.com/"},
+                            stream=True,
+                            timeout=30,
+                        ) as resp:
+                            resp.raise_for_status()
+                            with dest.open("wb") as fh:
+                                for chunk in resp.iter_content(chunk_size=65536):
+                                    if chunk:
+                                        fh.write(chunk)
+                        if dest.stat().st_size > 0:
+                            return dest
+                    raise RuntimeError(
+                        "Could not download this Instagram Reel (it may be private or rate-limited on this IP). "
+                        "Set IG_COOKIES_B64 for authenticated Reel downloads or run locally. "
+                        f"(yt-dlp: {ydl_exc})"
+                    ) from ydl_exc
+                raise
+        finally:
+            if temp_cookie and temp_cookie.exists():
+                temp_cookie.unlink(missing_ok=True)
 
         candidates = sorted(
             p for p in work_dir.glob("audio.*") if not p.name.endswith(".part")

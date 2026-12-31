@@ -53,7 +53,12 @@ from .skills import (
     write_skill_bundle,
 )
 from .sources import get_video_metadata, is_image_source, slugify
-from .transcribers import TranscriptionCancelled, detect_best_device, transcribe_video
+from .transcribers import (
+    TranscriptionCancelled,
+    detect_best_device,
+    detect_cloud_stt_provider,
+    transcribe_video,
+)
 
 try:
     from .formatters import render_vtt
@@ -739,6 +744,8 @@ def create_app(
                 "device": best_device,
                 "compute_type": best_compute,
                 "ocr_engine": detect_ocr_engine(),
+                "cloud_stt": detect_cloud_stt_provider(),
+                "serverless": is_serverless,
                 "cpu_count": os.cpu_count() or 4,
                 "recommended_model": "turbo",
                 "models": ["tiny", "base", "small", "turbo", "distil-large-v3", "medium", "large-v3"],

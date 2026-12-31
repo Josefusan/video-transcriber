@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import gc
 import html
 import inspect
+import json
 import math
+import mimetypes
 import os
 import re
 import selectors
@@ -18,6 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import requests
 import yt_dlp
 from youtube_transcript_api import YouTubeTranscriptApi
 
@@ -28,6 +32,8 @@ from .sources import (
     get_video_metadata,
     is_direct_media_url,
     is_image_source,
+    is_instagram_url,
+    normalize_instagram_url,
     prepare_audio,
 )
 
@@ -645,6 +651,169 @@ def _filter_quiet_hallucinations(
     return kept
 
 
+def detect_cloud_stt_provider() -> str | None:
+    """Return configured cloud STT provider ('groq', 'openai', or 'gemini') when set."""
+    if (os.environ.get("GROQ_API_KEY") or "").strip():
+        return "groq"
+    if (os.environ.get("OPENAI_API_KEY") or "").strip():
+        return "openai"
+    if (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip():
+        return "gemini"
+    return None
+
+
+def _has_local_whisper() -> bool:
+    if not shutil.which("ffmpeg"):
+        return False
+    try:
+        import faster_whisper  # noqa: F401
+        import numpy  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _transcribe_with_cloud_stt(
+    audio_path: Path,
+    *,
+    language: str | None = None,
+    initial_prompt: str | None = None,
+    log: LogFn | None = None,
+) -> tuple[list[TranscriptSegment], str | None, float | None, str]:
+    """Serverless-friendly cloud speech-to-text (Groq Whisper, OpenAI Whisper, or Gemini)."""
+    provider = detect_cloud_stt_provider()
+    if provider is None:
+        raise RuntimeError(
+            "Speech-to-text for Instagram Reels / non-captioned videos on Vercel requires a cloud Whisper key. "
+            "Add GROQ_API_KEY (free tier, whisper-large-v3-turbo), OPENAI_API_KEY, or GEMINI_API_KEY "
+            "to your Vercel project environment variables—or run locally at http://127.0.0.1:8420/."
+        )
+
+    mime, _ = mimetypes.guess_type(str(audio_path))
+    mime = mime or "audio/mp4"
+
+    if provider in {"groq", "openai"}:
+        if provider == "groq":
+            api_key = os.environ["GROQ_API_KEY"].strip()
+            endpoint = "https://api.groq.com/openai/v1/audio/transcriptions"
+            model_name = os.environ.get("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
+        else:
+            api_key = os.environ["OPENAI_API_KEY"].strip()
+            endpoint = "https://api.openai.com/v1/audio/transcriptions"
+            model_name = os.environ.get("OPENAI_WHISPER_MODEL", "whisper-1")
+
+        if log:
+            log(f"Transcribing audio via {provider.title()} Whisper ({model_name})...")
+
+        form_data: dict[str, Any] = {
+            "model": model_name,
+            "response_format": "verbose_json",
+        }
+        if language:
+            form_data["language"] = language
+        if initial_prompt:
+            form_data["prompt"] = initial_prompt
+
+        with audio_path.open("rb") as fh:
+            resp = requests.post(
+                endpoint,
+                headers={"Authorization": f"Bearer {api_key}"},
+                data=form_data,
+                files={"file": (audio_path.name, fh, mime)},
+                timeout=120,
+            )
+        if not resp.ok:
+            raise RuntimeError(
+                f"{provider.title()} Whisper API error ({resp.status_code}): {resp.text[:300]}"
+            )
+        payload = resp.json()
+        raw_segs = payload.get("segments") or []
+        segments: list[TranscriptSegment] = []
+        for s in raw_segs:
+            txt = str(s.get("text") or "").strip()
+            if not txt:
+                continue
+            segments.append(
+                TranscriptSegment(
+                    start=float(s.get("start") or 0.0),
+                    end=float(s.get("end") or float(s.get("start") or 0.0)),
+                    text=txt,
+                )
+            )
+        if not segments and (payload.get("text") or "").strip():
+            dur = float(payload.get("duration") or 0.0)
+            segments.append(TranscriptSegment(start=0.0, end=dur, text=str(payload["text"]).strip()))
+        duration = float(payload["duration"]) if payload.get("duration") is not None else (
+            segments[-1].end if segments else None
+        )
+        return segments, payload.get("language") or language, duration, f"{provider}-whisper:{model_name}"
+
+    # Gemini Flash audio/video transcription
+    api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    model_name = os.environ.get("GEMINI_STT_MODEL", "gemini-2.5-flash")
+    if log:
+        log(f"Transcribing audio via Gemini ({model_name})...")
+    raw_bytes = audio_path.read_bytes()
+    if len(raw_bytes) > 19 * 1024 * 1024:
+        raise RuntimeError(
+            "Media file exceeds 19 MB inline Gemini limit; configure GROQ_API_KEY or OPENAI_API_KEY for larger files."
+        )
+    prompt_txt = (
+        "Transcribe all spoken dialogue verbatim. Return ONLY valid JSON with this exact shape: "
+        '{"language":"en","segments":[{"start":0.0,"end":4.5,"text":"..."}]}. '
+        "Do not wrap in markdown code fences."
+    )
+    if language:
+        prompt_txt += f" Spoken language hint: {language}."
+    if initial_prompt:
+        prompt_txt += f" Vocabulary hint: {initial_prompt}."
+
+    resp = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+        params={"key": api_key},
+        json={
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt_txt},
+                        {
+                            "inline_data": {
+                                "mime_type": mime,
+                                "data": base64.b64encode(raw_bytes).decode("ascii"),
+                            }
+                        },
+                    ]
+                }
+            ],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.0},
+        },
+        timeout=120,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Gemini STT API error ({resp.status_code}): {resp.text[:300]}")
+    body = resp.json()
+    text_out = (
+        (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get(
+            "text"
+        )
+        or ""
+    ).strip()
+    text_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_out)
+    parsed = json.loads(text_out)
+    segments = [
+        TranscriptSegment(
+            start=float(s.get("start") or 0.0),
+            end=float(s.get("end") or float(s.get("start") or 0.0)),
+            text=str(s.get("text") or "").strip(),
+        )
+        for s in (parsed.get("segments") or [])
+        if str(s.get("text") or "").strip()
+    ]
+    duration = segments[-1].end if segments else None
+    return segments, parsed.get("language") or language, duration, f"gemini:{model_name}"
+
+
 def transcribe_with_whisper(
     audio_path: Path,
     model_size: str = "base",
@@ -659,6 +828,18 @@ def transcribe_with_whisper(
     on_segment: SegmentFn | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[list[TranscriptSegment], str | None, float | None]:
+    if not _has_local_whisper():
+        segments, det_lang, dur, _provider_tag = _transcribe_with_cloud_stt(
+            audio_path,
+            language=language,
+            initial_prompt=initial_prompt,
+            log=log,
+        )
+        if on_segment:
+            for seg in segments:
+                on_segment(seg)
+        return segments, det_lang, dur
+
     from faster_whisper import BatchedInferencePipeline
 
     if cancel_event and cancel_event.is_set():
@@ -835,6 +1016,9 @@ def transcribe_video(
             log=logger,
         )
 
+    if is_instagram_url(source):
+        source = normalize_instagram_url(source)
+
     logger(f"Inspecting source: {source}")
     metadata: VideoMetadata = get_video_metadata(source)
     logger(f"Title: {metadata.title}")
@@ -873,10 +1057,13 @@ def transcribe_video(
                 if mode == "captions":
                     raise RuntimeError(f"Failed to fetch YouTube captions: {exc}") from exc
                 logger(f"YouTube captions unavailable ({exc}); falling back to Whisper.")
-        elif is_direct_media_url(source):
+        elif is_direct_media_url(source) or is_instagram_url(source):
             if mode == "captions":
-                raise RuntimeError("Captions mode is not supported for direct media file URLs.")
-            logger("Direct media URL detected; proceeding directly to Whisper transcription.")
+                raise RuntimeError(
+                    "Captions mode is not supported for Instagram Reels or direct media URLs. Use Auto or Whisper mode."
+                )
+            kind_label = "Instagram Reel" if is_instagram_url(source) else "Direct media URL"
+            logger(f"{kind_label} detected; proceeding directly to Whisper transcription.")
         else:
             with tempfile.TemporaryDirectory(prefix="vt-subs-") as tmp:
                 try:
