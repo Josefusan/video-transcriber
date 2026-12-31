@@ -654,8 +654,10 @@ def create_app(
     transcripts_dir: Path | None = None,
     access_password: str | None = None,
 ) -> Starlette:
+    is_serverless = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
     env_dir = os.environ.get("VT_TRANSCRIPTS_DIR")
-    resolved_dir = transcripts_dir or (Path(env_dir) if env_dir else (Path.cwd() / "transcripts"))
+    default_dir = Path("/tmp/vt-transcripts") if is_serverless else (Path.cwd() / "transcripts")
+    resolved_dir = transcripts_dir or (Path(env_dir) if env_dir else default_dir)
     base_dir = resolved_dir.expanduser().resolve()
     configured_password = (
         access_password
@@ -1615,21 +1617,42 @@ def create_app(
         with jobs_lock:
             jobs[job_id] = job
 
+        job_kwargs = {
+            "mode": mode,
+            "model_size": model_size,
+            "language": language,
+            "allow_auto_captions": allow_auto_captions,
+            "device": device,
+            "batch_size": max(1, min(batch_size, 32)),
+            "initial_prompt": initial_prompt,
+            "image_sources": image_sources,
+            "cleanup_dir": cleanup_dir,
+            "override_title": override_title,
+        }
+
+        if is_serverless:
+            await asyncio.to_thread(_run_job, job, source, **job_kwargs)
+            if job.status == "error":
+                return JSONResponse(
+                    {"error": job.error or "Transcription failed.", "job_id": job_id, "job": job.snapshot()},
+                    status_code=400,
+                )
+            item = _read_saved_transcript(base_dir, job.slug) if job.slug else None
+            return JSONResponse(
+                {
+                    "job_id": job_id,
+                    "status": job.status,
+                    "slug": job.slug,
+                    "job": job.snapshot(),
+                    "transcript": item,
+                },
+                status_code=200,
+            )
+
         worker = threading.Thread(
             target=_run_job,
             args=(job, source),
-            kwargs={
-                "mode": mode,
-                "model_size": model_size,
-                "language": language,
-                "allow_auto_captions": allow_auto_captions,
-                "device": device,
-                "batch_size": max(1, min(batch_size, 32)),
-                "initial_prompt": initial_prompt,
-                "image_sources": image_sources,
-                "cleanup_dir": cleanup_dir,
-                "override_title": override_title,
-            },
+            kwargs=job_kwargs,
             daemon=True,
         )
         worker.start()

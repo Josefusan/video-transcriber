@@ -18,7 +18,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import yt_dlp
 from youtube_transcript_api import YouTubeTranscriptApi
 
@@ -240,7 +239,13 @@ def _get_whisper_model(
     *,
     log: LogFn | None = None,
 ) -> tuple[Any, str, str]:
-    from faster_whisper import WhisperModel
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise RuntimeError(
+            "Local Faster-Whisper is not installed in this serverless environment. "
+            "Use YouTube URLs in Auto/Captions mode here, or run the local/Docker studio for Whisper."
+        ) from exc
 
     resolved_device, resolved_compute = _resolve_device_and_compute(device, compute_type)
     cpu_threads = _detect_cpu_threads()
@@ -449,8 +454,10 @@ def _decode_audio_ffmpeg(
     audio_path: Path,
     sample_rate: int = 16000,
     cancel_event: threading.Event | None = None,
-) -> np.ndarray:
+) -> Any:
     """Decode any audio/video file to a 16kHz mono float32 numpy array via cancelable ffmpeg."""
+    import numpy as np
+
     if cancel_event and cancel_event.is_set():
         raise TranscriptionCancelled("Transcription cancelled.")
 
@@ -568,11 +575,13 @@ def _filter_supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
 
 
 def _filter_quiet_hallucinations(
-    audio: np.ndarray,
+    audio: Any,
     segments: list[TranscriptSegment],
     sample_rate: int = 16000,
 ) -> list[TranscriptSegment]:
     """Drop isolated Whisper hallucination segments that sit on quiet/silent audio."""
+    import numpy as np
+
     if not segments or audio.size == 0:
         return list(segments)
 

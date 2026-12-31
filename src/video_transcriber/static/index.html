@@ -2045,6 +2045,25 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Failed to start job');
 
+        if (data.status === 'completed' && (data.transcript || data.slug)) {
+          state.activeJobId = null;
+          state.activeJobProgress = 100;
+          state.viewingPendingJob = false;
+          setBusy(false);
+          renderSidebarActiveJobRow();
+          triggerEcgPulse();
+          playSfx('done');
+          showToast('Transcription complete');
+          await refreshLibrary(false);
+          if (data.transcript) {
+            setActiveTranscript(data.transcript, { animate: true });
+          } else if (data.slug) {
+            await openTranscript(data.slug, { animate: true });
+          }
+          updateIsland({ label: 'Ready', meta: `${state.library.length} saved`, alive: false });
+          return;
+        }
+
         state.activeJobId = data.job_id;
         renderSidebarActiveJobRow();
         subscribeToJob(data.job_id);
