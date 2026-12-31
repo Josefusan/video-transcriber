@@ -655,3 +655,104 @@ def test_web_folders_and_pinning(tmp_path: Path) -> None:
     assert code == 200
     assert data["pinned"] is False
     assert (tmp_path / ".library-organization.json").exists()
+
+
+def test_web_password_protection(tmp_path: Path) -> None:
+    import asyncio
+
+    from video_transcriber.web import create_app
+
+    app = create_app(transcripts_dir=tmp_path, access_password="super-secret-pass")
+
+    async def req(
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        extra_headers: list[tuple[bytes, bytes]] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        body_bytes = json.dumps(payload).encode() if payload is not None else b""
+        headers = list(extra_headers or [])
+        if payload is not None:
+            headers.append((b"content-type", b"application/json"))
+        sent = False
+        done = asyncio.Event()
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            await done.wait()
+            return {"type": "http.disconnect"}
+
+        status_code = 0
+        resp_headers: dict[str, str] = {}
+        chunks: list[bytes] = []
+
+        async def send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                for k, v in message.get("headers", []):
+                    resp_headers[k.decode().lower()] = v.decode()
+            elif message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    done.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8420),
+        }
+        await app(scope, receive, send)
+        return status_code, resp_headers, b"".join(chunks)
+
+    # Healthcheck stays open for Railway/Docker probes
+    code, _, _ = asyncio.run(req("GET", "/api/health"))
+    assert code == 200
+
+    # Protected routes reject unauthenticated traffic
+    code, _, _ = asyncio.run(req("GET", "/api/transcripts"))
+    assert code == 401
+    code, _, body = asyncio.run(req("GET", "/"))
+    assert code == 401
+    assert b"Access password" in body
+
+    # Wrong password fails
+    code, _, _ = asyncio.run(req("POST", "/api/auth/login", {"password": "wrong"}))
+    assert code == 401
+
+    # Correct password sets HttpOnly session cookie
+    code, headers, _ = asyncio.run(
+        req("POST", "/api/auth/login", {"password": "super-secret-pass"})
+    )
+    assert code == 200
+    set_cookie = headers.get("set-cookie", "")
+    assert "vt_session=" in set_cookie
+    cookie_pair = set_cookie.split(";", 1)[0]
+
+    # Authenticated request succeeds with session cookie
+    code, _, body = asyncio.run(
+        req("GET", "/api/transcripts", extra_headers=[(b"cookie", cookie_pair.encode())])
+    )
+    assert code == 200
+    assert json.loads(body)["items"] == []
+
+    # Bearer token also works
+    code, _, _ = asyncio.run(
+        req(
+            "GET",
+            "/api/transcripts",
+            extra_headers=[(b"authorization", b"Bearer super-secret-pass")],
+        )
+    )
+    assert code == 200

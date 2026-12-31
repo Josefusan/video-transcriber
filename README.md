@@ -95,6 +95,15 @@ By default it listens on `http://127.0.0.1:8420` (customize with `--port` or `--
 - Live parameter controls (strategy, Faster-Whisper model, language, auto-captions toggle) and real-time progress streaming via SSE.
 - Built-in transcript library, live search with match highlighting, light/dark mode, and one-click copy/download for `.md`, `.txt`, `.srt`, and `.json`.
 
+## 24/7 Cloud Deployment (Railway / Docker)
+
+The repo includes a production [`Dockerfile`](Dockerfile) (`ffmpeg`, `tesseract-ocr`, `faster-whisper`) and [`railway.toml`](railway.toml) with optional password protection (`VT_ACCESS_PASSWORD`):
+
+1. Create a new **Railway** project → **Deploy from GitHub repo** → select `Josefusan/video-transcriber` (Railway auto-detects `Dockerfile` and `railway.toml`).
+2. Attach a **Persistent Volume** mounted at `/data` (persists `/data/transcripts`, folders, pins, naming memory, and cached Whisper models in `/data/hf-cache`).
+3. In Railway **Variables**, set `VT_ACCESS_PASSWORD=<your-password>` to protect your public URL with a sign-in gate (leave unset locally for zero-friction access).
+4. In Railway **Settings → Networking**, click **Generate Domain** for your permanent HTTPS URL.
+
 ## MCP Server
 
 `video-transcriber` ships with a Model Context Protocol (MCP) server (`video-transcriber-mcp`) over `stdio` (as well as `streamable-http` and `sse`).

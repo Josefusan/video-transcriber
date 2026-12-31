@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import mimetypes
 import os
@@ -17,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
@@ -566,13 +571,149 @@ def _save_org(org_path: Path, org: dict[str, Any]) -> None:
     tmp_path.replace(org_path)
 
 
-def create_app(transcripts_dir: Path | None = None) -> Starlette:
-    base_dir = (transcripts_dir or (Path.cwd() / "transcripts")).expanduser().resolve()
+_SESSION_COOKIE_NAME = "vt_session"
+
+_LOGIN_HTML = """<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Video Transcriber — Sign In</title>
+  <style>
+    :root { --paper:#0b0b0c; --ink:#f5f5f5; --quiet:#8e8e93; --line:rgba(255,255,255,.11); --fill:rgba(255,255,255,.06); --red:#ff453a; }
+    * { box-sizing: border-box; }
+    body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--paper); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"Inter",sans-serif; padding:24px; }
+    .card { width:100%; max-width:340px; border:1px solid var(--line); border-radius:16px; padding:28px 24px; background:rgba(255,255,255,.02); }
+    h1 { margin:0 0 6px; font-size:16px; font-weight:600; letter-spacing:-0.01em; }
+    p { margin:0 0 18px; font-size:12px; color:var(--quiet); line-height:1.5; }
+    input { width:100%; height:38px; padding:0 12px; border-radius:9px; border:1px solid var(--line); background:var(--fill); color:var(--ink); font-size:13px; outline:none; }
+    input:focus { border-color:var(--ink); }
+    button { width:100%; height:38px; margin-top:10px; border:0; border-radius:9px; background:var(--ink); color:var(--paper); font-size:13px; font-weight:600; cursor:pointer; }
+    button:hover { opacity:.9; }
+    .err { margin-top:10px; font-size:12px; color:var(--red); min-height:16px; }
+  </style>
+</head>
+<body>
+  <form class="card" id="f">
+    <h1>Video Transcriber Studio</h1>
+    <p>Enter your access password to unlock your library and transcription engine.</p>
+    <input id="pw" type="password" placeholder="Access password" autocomplete="current-password" required autofocus />
+    <button type="submit">Unlock</button>
+    <div class="err" id="err"></div>
+  </form>
+  <script>
+    document.getElementById('f').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const err = document.getElementById('err');
+      err.textContent = '';
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: document.getElementById('pw').value }),
+      });
+      if (res.ok) { window.location.href = '/'; return; }
+      const d = await res.json().catch(() => ({}));
+      err.textContent = d.error || 'Incorrect password';
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+def _session_token_for_password(password: str) -> str:
+    return hmac.new(
+        password.encode("utf-8"),
+        b"video-transcriber-session-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _request_has_valid_auth(request: Request, password: str) -> bool:
+    expected_token = _session_token_for_password(password)
+    cookie_val = request.cookies.get(_SESSION_COOKIE_NAME) or ""
+    if cookie_val and hmac.compare_digest(cookie_val, expected_token):
+        return True
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        if hmac.compare_digest(token, password):
+            return True
+    elif auth_header.lower().startswith("basic "):
+        try:
+            decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+            _, _, supplied_pw = decoded.partition(":")
+            if hmac.compare_digest(supplied_pw, password):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def create_app(
+    transcripts_dir: Path | None = None,
+    access_password: str | None = None,
+) -> Starlette:
+    env_dir = os.environ.get("VT_TRANSCRIPTS_DIR")
+    resolved_dir = transcripts_dir or (Path(env_dir) if env_dir else (Path.cwd() / "transcripts"))
+    base_dir = resolved_dir.expanduser().resolve()
+    configured_password = (
+        access_password
+        if access_password is not None
+        else os.environ.get("VT_ACCESS_PASSWORD", "")
+    ).strip()
     naming_memory_path = base_dir / ".skill-naming-memory.json"
     org_path = base_dir / ".library-organization.json"
     org_lock = threading.Lock()
     jobs: dict[str, JobState] = {}
     jobs_lock = threading.Lock()
+
+    async def login_page(_request: Request) -> Response:
+        return HTMLResponse(_LOGIN_HTML)
+
+    async def auth_login(request: Request) -> Response:
+        if not configured_password:
+            return JSONResponse({"authenticated": True, "auth_enabled": False})
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+        supplied = str((body or {}).get("password") or "")
+        if not hmac.compare_digest(supplied, configured_password):
+            return JSONResponse({"error": "Incorrect password."}, status_code=401)
+        is_https = (
+            request.url.scheme == "https"
+            or (request.headers.get("x-forwarded-proto") or "").lower() == "https"
+        )
+        resp = JSONResponse({"authenticated": True})
+        resp.set_cookie(
+            key=_SESSION_COOKIE_NAME,
+            value=_session_token_for_password(configured_password),
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            max_age=60 * 60 * 24 * 30,
+            path="/",
+        )
+        return resp
+
+    async def auth_logout(_request: Request) -> Response:
+        resp = JSONResponse({"authenticated": False})
+        resp.delete_cookie(key=_SESSION_COOKIE_NAME, path="/")
+        return resp
+
+    class _PasswordGateMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request: Request, call_next):
+            if not configured_password:
+                return await call_next(request)
+            path = request.url.path
+            if path in {"/api/health", "/login", "/api/auth/login", "/api/auth/logout"}:
+                return await call_next(request)
+            if _request_has_valid_auth(request, configured_password):
+                return await call_next(request)
+            if path.startswith("/api/"):
+                return JSONResponse({"error": "Authentication required."}, status_code=401)
+            return HTMLResponse(_LOGIN_HTML, status_code=401)
 
     async def index(_request: Request) -> Response:
         html_path = _STATIC_DIR / "index.html"
@@ -1564,6 +1705,9 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
 
     routes = [
         Route("/", index, methods=["GET"]),
+        Route("/login", login_page, methods=["GET"]),
+        Route("/api/auth/login", auth_login, methods=["POST"]),
+        Route("/api/auth/logout", auth_logout, methods=["POST"]),
         Route("/api/health", health, methods=["GET"]),
         Route("/api/capabilities", capabilities, methods=["GET"]),
         Route("/api/search", search_transcripts, methods=["GET"]),
@@ -1590,23 +1734,36 @@ def create_app(transcripts_dir: Path | None = None) -> Starlette:
         Route("/api/jobs/{job_id}/cancel", cancel_job, methods=["POST"]),
         Route("/api/jobs/{job_id}/events", job_events, methods=["GET"]),
     ]
-    return Starlette(routes=routes)
+    middleware = [Middleware(_PasswordGateMiddleware)] if configured_password else []
+    return Starlette(routes=routes, middleware=middleware)
 
 
 def main(argv: list[str] | None = None) -> int:
     import uvicorn
 
+    default_host = os.environ.get("HOST", "127.0.0.1")
+    default_port = int(os.environ.get("PORT", "8420"))
+
     parser = argparse.ArgumentParser(
         prog="video-transcriber-ui",
         description="Launch the local Video Transcriber web GUI.",
     )
-    parser.add_argument("--host", default="127.0.0.1", help="Host to bind to. Default: 127.0.0.1.")
-    parser.add_argument("--port", type=int, default=8420, help="Port to listen on. Default: 8420.")
+    parser.add_argument(
+        "--host",
+        default=default_host,
+        help="Host to bind to. Default: $HOST or 127.0.0.1.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=default_port,
+        help="Port to listen on. Default: $PORT or 8420.",
+    )
     parser.add_argument(
         "--transcripts-dir",
         type=Path,
         default=None,
-        help="Directory where transcripts are stored. Defaults to ./transcripts.",
+        help="Directory where transcripts are stored. Defaults to $VT_TRANSCRIPTS_DIR or ./transcripts.",
     )
     parser.add_argument(
         "--open",
