@@ -38,6 +38,20 @@ _INSTAGRAM_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TWITTER_HOSTS = {
+    "x.com",
+    "www.x.com",
+    "mobile.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+    "fxtwitter.com",
+    "vxtwitter.com",
+    "fixupx.com",
+}
+
+_TWITTER_PATH_RE = re.compile(r"^/(?:i/web|[^/]+)/status(?:es)?/(\d{10,25})(?:/|$)", re.IGNORECASE)
+
 _BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -150,6 +164,94 @@ def normalize_instagram_url(url: str) -> str:
     if not code:
         return url.strip()
     return f"https://www.instagram.com/reel/{code}/"
+
+
+def extract_tweet_id(url: str) -> str | None:
+    parsed = urlparse(url.strip())
+    host = parsed.netloc.lower().split(":")[0]
+    if host not in _TWITTER_HOSTS:
+        return None
+    m = _TWITTER_PATH_RE.match(parsed.path or "")
+    return m.group(1) if m else None
+
+
+def is_twitter_url(url: str) -> bool:
+    return extract_tweet_id(url) is not None
+
+
+def normalize_twitter_url(url: str) -> str:
+    tid = extract_tweet_id(url)
+    if not tid:
+        return url.strip()
+    return f"https://x.com/i/status/{tid}"
+
+
+def _extract_twitter_public_info(url: str) -> dict[str, Any] | None:
+    """Cookie-free public fallback for X/Twitter video tweets via fxtwitter/vxtwitter APIs."""
+    tid = extract_tweet_id(url)
+    if not tid:
+        return None
+
+    headers = {"User-Agent": _BROWSER_UA, "Accept": "application/json"}
+
+    # 1. api.fxtwitter.com
+    try:
+        resp = requests.get(f"https://api.fxtwitter.com/status/{tid}", headers=headers, timeout=15)
+        if resp.ok:
+            tweet = (resp.json() or {}).get("tweet") or {}
+            media = tweet.get("media") or {}
+            videos = media.get("videos") or []
+            if videos and isinstance(videos[0], dict) and videos[0].get("url"):
+                vid = videos[0]
+                author = (tweet.get("author") or {}).get("screen_name")
+                text = (tweet.get("text") or "").strip()
+                title = (text.splitlines()[0][:110].strip() if text else "") or (
+                    f"X Video by @{author}" if author else f"X Video {tid}"
+                )
+                return {
+                    "video_url": vid["url"],
+                    "title": title,
+                    "channel": f"@{author}" if author else "X",
+                    "duration_seconds": (
+                        float(vid["duration"]) if vid.get("duration") is not None else None
+                    ),
+                    "video_id": tid,
+                    "webpage_url": f"https://x.com/i/status/{tid}",
+                }
+    except Exception:
+        pass
+
+    # 2. api.vxtwitter.com
+    try:
+        resp = requests.get(
+            f"https://api.vxtwitter.com/Twitter/status/{tid}", headers=headers, timeout=15
+        )
+        if resp.ok:
+            data = resp.json() or {}
+            media_list = data.get("media_extended") or []
+            vid = next(
+                (m for m in media_list if isinstance(m, dict) and m.get("type") in {"video", "gif"} and m.get("url")),
+                None,
+            )
+            if vid:
+                author = data.get("user_screen_name")
+                text = (data.get("text") or "").strip()
+                title = (text.splitlines()[0][:110].strip() if text else "") or (
+                    f"X Video by @{author}" if author else f"X Video {tid}"
+                )
+                dur_ms = vid.get("duration_millis")
+                return {
+                    "video_url": vid["url"],
+                    "title": title,
+                    "channel": f"@{author}" if author else "X",
+                    "duration_seconds": float(dur_ms) / 1000.0 if dur_ms else None,
+                    "video_id": tid,
+                    "webpage_url": f"https://x.com/i/status/{tid}",
+                }
+    except Exception:
+        pass
+
+    return None
 
 
 def _resolve_cookiefile(work_dir: Path | None = None) -> tuple[str | None, Path | None]:
@@ -386,7 +488,11 @@ def get_video_metadata(source: str) -> VideoMetadata:
             extractor="local",
         )
 
-    norm_source = normalize_instagram_url(source) if is_instagram_url(source) else source
+    norm_source = (
+        normalize_instagram_url(source)
+        if is_instagram_url(source)
+        else (normalize_twitter_url(source) if is_twitter_url(source) else source)
+    )
     cookiefile, temp_cookie = _resolve_cookiefile()
     ydl_opts: dict[str, Any] = {
         "quiet": True,
@@ -420,6 +526,19 @@ def get_video_metadata(source: str) -> VideoMetadata:
                     "Make sure the Reel is public, or set IG_COOKIES_B64 in environment variables. "
                     f"(yt-dlp: {ydl_exc})"
                 ) from ydl_exc
+            if is_twitter_url(norm_source):
+                tw_info = _extract_twitter_public_info(norm_source)
+                if tw_info:
+                    return VideoMetadata(
+                        source=norm_source,
+                        title=tw_info["title"],
+                        is_url=True,
+                        channel=tw_info.get("channel"),
+                        duration_seconds=tw_info.get("duration_seconds"),
+                        video_id=tw_info.get("video_id"),
+                        extractor="Twitter",
+                        webpage_url=tw_info.get("webpage_url") or norm_source,
+                    )
             raise
     finally:
         if temp_cookie and temp_cookie.exists():
@@ -437,7 +556,12 @@ def get_video_metadata(source: str) -> VideoMetadata:
         channel=channel,
         duration_seconds=float(info["duration"]) if info.get("duration") is not None else None,
         upload_date=upload_date,
-        video_id=info.get("id") or extract_youtube_id(norm_source) or extract_instagram_shortcode(norm_source),
+        video_id=(
+            info.get("id")
+            or extract_youtube_id(norm_source)
+            or extract_instagram_shortcode(norm_source)
+            or extract_tweet_id(norm_source)
+        ),
         extractor=info.get("extractor_key") or info.get("extractor"),
         webpage_url=info.get("webpage_url") or norm_source,
     )
@@ -448,7 +572,11 @@ def prepare_audio(source: str, work_dir: Path, *, copy_local: bool = False) -> P
     work_dir.mkdir(parents=True, exist_ok=True)
 
     if is_url(source):
-        norm_source = normalize_instagram_url(source) if is_instagram_url(source) else source
+        norm_source = (
+            normalize_instagram_url(source)
+            if is_instagram_url(source)
+            else (normalize_twitter_url(source) if is_twitter_url(source) else source)
+        )
         out_template = str(work_dir / "audio.%(ext)s")
         has_ffmpeg = bool(shutil.which("ffmpeg"))
         # Without ffmpeg (e.g., Vercel serverless), request a single progressive audio/mp4 stream
@@ -476,13 +604,18 @@ def prepare_audio(source: str, work_dir: Path, *, copy_local: bool = False) -> P
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     ydl.download([norm_source])
             except Exception as ydl_exc:
-                if is_instagram_url(norm_source):
-                    ig_info = _extract_instagram_public_info(norm_source)
-                    if ig_info and ig_info.get("video_url"):
+                if is_instagram_url(norm_source) or is_twitter_url(norm_source):
+                    pub_info = (
+                        _extract_instagram_public_info(norm_source)
+                        if is_instagram_url(norm_source)
+                        else _extract_twitter_public_info(norm_source)
+                    )
+                    if pub_info and pub_info.get("video_url"):
                         dest = work_dir / "audio.mp4"
+                        ref = "https://www.instagram.com/" if is_instagram_url(norm_source) else "https://x.com/"
                         with requests.get(
-                            ig_info["video_url"],
-                            headers={"User-Agent": _BROWSER_UA, "Referer": "https://www.instagram.com/"},
+                            pub_info["video_url"],
+                            headers={"User-Agent": _BROWSER_UA, "Referer": ref},
                             stream=True,
                             timeout=30,
                         ) as resp:
@@ -493,11 +626,12 @@ def prepare_audio(source: str, work_dir: Path, *, copy_local: bool = False) -> P
                                         fh.write(chunk)
                         if dest.stat().st_size > 0:
                             return dest
-                    raise RuntimeError(
-                        "Could not download this Instagram Reel (it may be private or rate-limited on this IP). "
-                        "Set IG_COOKIES_B64 for authenticated Reel downloads or run locally. "
-                        f"(yt-dlp: {ydl_exc})"
-                    ) from ydl_exc
+                    if is_instagram_url(norm_source):
+                        raise RuntimeError(
+                            "Could not download this Instagram Reel (it may be private or rate-limited on this IP). "
+                            "Set IG_COOKIES_B64 for authenticated Reel downloads or run locally. "
+                            f"(yt-dlp: {ydl_exc})"
+                        ) from ydl_exc
                 raise
         finally:
             if temp_cookie and temp_cookie.exists():

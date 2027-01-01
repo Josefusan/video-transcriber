@@ -972,3 +972,17 @@ def test_http_mcp_endpoint_and_one_shot_skills(tmp_path: Path, monkeypatch: pyte
     assert "Porkbun" in rest_data["txt"]
     assert isinstance(rest_data["json"], dict)
     assert rest_data["skill_count"] >= 1
+
+
+def test_twitter_x_video_url_parsing() -> None:
+    from video_transcriber.sources import extract_tweet_id, is_twitter_url, normalize_twitter_url
+
+    assert extract_tweet_id("https://x.com/elonmusk/status/1876543210987654321?s=20") == "1876543210987654321"
+    assert extract_tweet_id("https://twitter.com/user/status/1876543210987654321/video/1") == "1876543210987654321"
+    assert extract_tweet_id("https://mobile.x.com/i/web/status/1876543210987654321") == "1876543210987654321"
+    assert is_twitter_url("https://fxtwitter.com/user/status/1876543210987654321")
+    assert not is_twitter_url("https://x.com/home")
+    assert (
+        normalize_twitter_url("https://twitter.com/user/status/1876543210987654321?s=46")
+        == "https://x.com/i/status/1876543210987654321"
+    )

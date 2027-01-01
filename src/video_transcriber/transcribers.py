@@ -33,7 +33,9 @@ from .sources import (
     is_direct_media_url,
     is_image_source,
     is_instagram_url,
+    is_twitter_url,
     normalize_instagram_url,
+    normalize_twitter_url,
     prepare_audio,
 )
 
@@ -1018,6 +1020,8 @@ def transcribe_video(
 
     if is_instagram_url(source):
         source = normalize_instagram_url(source)
+    elif is_twitter_url(source):
+        source = normalize_twitter_url(source)
 
     logger(f"Inspecting source: {source}")
     metadata: VideoMetadata = get_video_metadata(source)
@@ -1057,12 +1061,17 @@ def transcribe_video(
                 if mode == "captions":
                     raise RuntimeError(f"Failed to fetch YouTube captions: {exc}") from exc
                 logger(f"YouTube captions unavailable ({exc}); falling back to Whisper.")
-        elif is_direct_media_url(source) or is_instagram_url(source):
+        elif is_direct_media_url(source) or is_instagram_url(source) or is_twitter_url(source):
             if mode == "captions":
                 raise RuntimeError(
-                    "Captions mode is not supported for Instagram Reels or direct media URLs. Use Auto or Whisper mode."
+                    "Captions mode is not supported for Instagram Reels, X/Twitter videos, or direct media URLs. "
+                    "Use Auto or Whisper mode."
                 )
-            kind_label = "Instagram Reel" if is_instagram_url(source) else "Direct media URL"
+            kind_label = (
+                "Instagram Reel"
+                if is_instagram_url(source)
+                else ("X/Twitter video" if is_twitter_url(source) else "Direct media URL")
+            )
             logger(f"{kind_label} detected; proceeding directly to Whisper transcription.")
         else:
             with tempfile.TemporaryDirectory(prefix="vt-subs-") as tmp:
