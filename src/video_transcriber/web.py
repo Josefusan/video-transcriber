@@ -713,12 +713,14 @@ def create_app(
         async def dispatch(self, request: Request, call_next):
             if not configured_password:
                 return await call_next(request)
+            if request.method == "OPTIONS":
+                return await call_next(request)
             path = request.url.path
             if path in {"/api/health", "/login", "/api/auth/login", "/api/auth/logout"}:
                 return await call_next(request)
             if _request_has_valid_auth(request, configured_password):
                 return await call_next(request)
-            if path.startswith("/api/"):
+            if path.startswith("/api/") or path == "/mcp":
                 return JSONResponse({"error": "Authentication required."}, status_code=401)
             return HTMLResponse(_LOGIN_HTML, status_code=401)
 
@@ -1733,8 +1735,187 @@ def create_app(
             },
         )
 
+    _CORS_HEADERS = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, Mcp-Session-Id, Accept",
+    }
+
+    async def api_v1_transcribe(request: Request) -> Response:
+        """One-shot synchronous REST endpoint for agents/software: returns txt, json, md, and skills immediately."""
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=_CORS_HEADERS)
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400, headers=_CORS_HEADERS)
+        if not isinstance(body, dict) or not str(body.get("source") or "").strip():
+            return JSONResponse(
+                {"error": "Field 'source' (video URL, Instagram Reel URL, or file path) is required."},
+                status_code=400,
+                headers=_CORS_HEADERS,
+            )
+        from .mcp_server import transcribe_and_extract_skills
+
+        try:
+            payload = await asyncio.to_thread(
+                transcribe_and_extract_skills,
+                source=str(body["source"]).strip(),
+                mode=str(body.get("mode") or "auto"),
+                model_size=str(body.get("model_size") or body.get("model") or "turbo"),
+                language=body.get("language") or None,
+                allow_auto_captions=bool(body.get("allow_auto_captions", True)),
+                formats=body.get("formats") or ["txt", "json", "md"],
+                include_skills=bool(body.get("include_skills", True)),
+                max_skills=int(body.get("max_skills") or 0),
+                min_words_per_skill=int(body.get("min_words_per_skill") or 110),
+                save_to_library=bool(body.get("save_to_library", True)),
+                initial_prompt=body.get("initial_prompt") or None,
+            )
+            return JSONResponse(payload, headers=_CORS_HEADERS)
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400, headers=_CORS_HEADERS)
+
+    async def mcp_http_endpoint(request: Request) -> Response:
+        """Stateless Streamable HTTP MCP JSON-RPC 2.0 endpoint (/mcp) for remote agents & software."""
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=_CORS_HEADERS)
+
+        from .mcp_server import MCP_TOOL_DEFINITIONS, dispatch_mcp_tool
+
+        if request.method == "GET":
+            return JSONResponse(
+                {
+                    "name": "video-transcriber",
+                    "version": "0.2.0",
+                    "protocol": "mcp-streamable-http",
+                    "endpoint": "/mcp",
+                    "rest_endpoint": "/api/v1/transcribe",
+                    "tools": [t["name"] for t in MCP_TOOL_DEFINITIONS],
+                },
+                headers=_CORS_HEADERS,
+            )
+
+        try:
+            rpc = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+                status_code=400,
+                headers=_CORS_HEADERS,
+            )
+
+        if not isinstance(rpc, dict):
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}},
+                status_code=400,
+                headers=_CORS_HEADERS,
+            )
+
+        req_id = rpc.get("id")
+        method = str(rpc.get("method") or "")
+        params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
+
+        if method == "notifications/initialized" or (method.startswith("notifications/") and req_id is None):
+            return Response(status_code=202, headers=_CORS_HEADERS)
+
+        if method == "initialize":
+            client_proto = str(params.get("protocolVersion") or "2025-03-26")
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": client_proto,
+                        "capabilities": {"tools": {"listChanged": False}},
+                        "serverInfo": {"name": "video-transcriber", "version": "0.2.0"},
+                        "instructions": (
+                            "Use transcribe_and_extract_skills to transcribe any YouTube URL, Instagram Reel, "
+                            "MP4, or media file and immediately receive txt, json, md, and context-named skill .md files."
+                        ),
+                    },
+                },
+                headers=_CORS_HEADERS,
+            )
+
+        if method == "ping":
+            return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {}}, headers=_CORS_HEADERS)
+
+        if method == "tools/list":
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"tools": MCP_TOOL_DEFINITIONS},
+                },
+                headers=_CORS_HEADERS,
+            )
+
+        if method == "tools/call":
+            tool_name = str(params.get("name") or "")
+            tool_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            try:
+                tool_result = await asyncio.to_thread(
+                    dispatch_mcp_tool,
+                    tool_name,
+                    tool_args,
+                    default_transcripts_dir=base_dir,
+                )
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json.dumps(tool_result, ensure_ascii=False),
+                                }
+                            ],
+                            "structuredContent": tool_result,
+                            "isError": False,
+                        },
+                    },
+                    headers=_CORS_HEADERS,
+                )
+            except KeyError:
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
+                    },
+                    status_code=200,
+                    headers=_CORS_HEADERS,
+                )
+            except Exception as exc:
+                return JSONResponse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": f"Error: {exc}"}],
+                            "isError": True,
+                        },
+                    },
+                    status_code=200,
+                    headers=_CORS_HEADERS,
+                )
+
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            },
+            status_code=200,
+            headers=_CORS_HEADERS,
+        )
+
     routes = [
         Route("/", index, methods=["GET"]),
+        Route("/mcp", mcp_http_endpoint, methods=["GET", "POST", "OPTIONS"]),
+        Route("/api/v1/transcribe", api_v1_transcribe, methods=["POST", "OPTIONS"]),
         Route("/login", login_page, methods=["GET"]),
         Route("/api/auth/login", auth_login, methods=["POST"]),
         Route("/api/auth/logout", auth_logout, methods=["POST"]),

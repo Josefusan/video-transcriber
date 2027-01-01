@@ -841,3 +841,134 @@ def test_cloud_stt_fallback_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert segs[0].text == "Here is the Instagram Reel hook."
     assert lang == "en"
     assert dur == 12.5
+
+
+def test_http_mcp_endpoint_and_one_shot_skills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from video_transcriber import mcp_server
+    from video_transcriber.web import create_app
+
+    # Seed one saved transcript in the library
+    seed_meta = VideoMetadata(
+        source="https://www.instagram.com/reel/C8demo999/",
+        title="Cold Email Warmup Playbook",
+        is_url=True,
+        duration_seconds=45.0,
+    )
+    seed_res = TranscriptResult(
+        metadata=seed_meta,
+        segments=[
+            TranscriptSegment(
+                0.0,
+                20.0,
+                "First, buy secondary .com domains on Porkbun and warm up each inbox for 14 days before outbound.",
+            ),
+            TranscriptSegment(
+                20.0,
+                45.0,
+                "Always verify every lead list so bounce rates stay under 1 percent and protect domain reputation.",
+            ),
+        ],
+        method="faster-whisper",
+        model="turbo",
+        language="en",
+    )
+    write_outputs(seed_res, tmp_path / "cold-email-warmup", formats=("md", "txt", "json"))
+
+    monkeypatch.setattr(mcp_server, "_transcribe_video", lambda *a, **kw: seed_res)
+
+    app = create_app(transcripts_dir=tmp_path)
+
+    async def req(method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+        body_bytes = json.dumps(payload).encode() if payload is not None else b""
+        headers = [(b"content-type", b"application/json")] if payload is not None else []
+        sent = False
+        done = asyncio.Event()
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            await done.wait()
+            return {"type": "http.disconnect"}
+
+        status_code = 0
+        chunks: list[bytes] = []
+
+        async def send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            elif message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    done.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8420),
+        }
+        await app(scope, receive, send)
+        return status_code, json.loads(b"".join(chunks) or b"{}")
+
+    # Discovery GET /mcp
+    code, info = asyncio.run(req("GET", "/mcp"))
+    assert code == 200
+    assert "transcribe_and_extract_skills" in info["tools"]
+
+    # JSON-RPC initialize & tools/list
+    code, init = asyncio.run(req("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+    assert code == 200
+    assert init["result"]["serverInfo"]["name"] == "video-transcriber"
+
+    code, listed = asyncio.run(req("POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+    assert code == 200
+    tool_names = {t["name"] for t in listed["result"]["tools"]}
+    assert {"transcribe_and_extract_skills", "list_library_transcripts", "get_saved_transcript", "search_library_transcripts"}.issubset(tool_names)
+
+    # JSON-RPC tools/call -> get_saved_transcript returns txt, json, md, and skills immediately
+    code, call_resp = asyncio.run(
+        req(
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_saved_transcript",
+                    "arguments": {"slug": "cold-email-warmup", "formats": ["txt", "json"], "include_skills": True},
+                },
+            },
+        )
+    )
+    assert code == 200
+    structured = call_resp["result"]["structuredContent"]
+    assert "Porkbun" in structured["txt"]
+    assert isinstance(structured["json"], dict)
+    assert structured["skill_count"] >= 1
+    assert structured["skills"][0]["filename"].endswith(".md")
+
+    # One-shot REST /api/v1/transcribe returns txt, json, and skills immediately
+    code, rest_data = asyncio.run(
+        req(
+            "POST",
+            "/api/v1/transcribe",
+            {"source": "https://www.instagram.com/reel/C8demo999/", "include_skills": True, "formats": ["txt", "json"]},
+        )
+    )
+    assert code == 200
+    assert "Porkbun" in rest_data["txt"]
+    assert isinstance(rest_data["json"], dict)
+    assert rest_data["skill_count"] >= 1
