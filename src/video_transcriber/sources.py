@@ -52,6 +52,14 @@ _TWITTER_HOSTS = {
 
 _TWITTER_PATH_RE = re.compile(r"^/(?:i/web|[^/]+)/status(?:es)?/(\d{10,25})(?:/|$)", re.IGNORECASE)
 
+_TIKTOK_HOSTS = {
+    "tiktok.com",
+    "www.tiktok.com",
+    "m.tiktok.com",
+    "vm.tiktok.com",
+    "vt.tiktok.com",
+}
+
 _BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -113,6 +121,19 @@ def is_image_file(source: str) -> bool:
 
 def is_image_source(source: str) -> bool:
     return is_image_file(source) or is_image_url(source)
+
+
+def is_pdf_url(source: str) -> bool:
+    if not is_url(source):
+        return False
+    return urlparse(source.strip()).path.lower().endswith(".pdf")
+
+
+def is_tiktok_url(source: str) -> bool:
+    if not is_url(source):
+        return False
+    host = urlparse(source.strip()).netloc.lower().split(":")[0]
+    return host in _TIKTOK_HOSTS
 
 
 def is_direct_media_url(source: str) -> bool:
@@ -476,6 +497,18 @@ def get_video_metadata(source: str) -> VideoMetadata:
             extractor="image-ocr",
         )
 
+    if is_pdf_url(source):
+        parsed = urlparse(source.strip())
+        stem = Path(parsed.path).stem.replace("-", " ").replace("_", " ").strip() or "PDF Document"
+        return VideoMetadata(
+            source=source.strip(),
+            title=stem,
+            is_url=True,
+            channel=parsed.netloc or "PDF",
+            extractor="context-dev-pdf",
+            webpage_url=source.strip(),
+        )
+
     if not is_url(source):
         path = Path(source).expanduser().resolve()
         if not path.exists():
@@ -509,7 +542,16 @@ def get_video_metadata(source: str) -> VideoMetadata:
                 info = ydl.extract_info(norm_source, download=False)
         except Exception as ydl_exc:
             if is_instagram_url(norm_source):
-                ig_info = _extract_instagram_public_info(norm_source)
+                from .context_dev import has_context_dev_key, scrape_instagram_post
+
+                ig_info = None
+                if has_context_dev_key():
+                    try:
+                        ig_info = scrape_instagram_post(norm_source)
+                    except Exception:
+                        ig_info = None
+                if not ig_info:
+                    ig_info = _extract_instagram_public_info(norm_source)
                 if ig_info:
                     return VideoMetadata(
                         source=norm_source,
@@ -523,9 +565,28 @@ def get_video_metadata(source: str) -> VideoMetadata:
                     )
                 raise RuntimeError(
                     "Instagram blocked extraction for this Reel (login or rate-limit wall). "
-                    "Make sure the Reel is public, or set IG_COOKIES_B64 in environment variables. "
+                    "Make sure the Reel is public, or configure CONTEXT_DEV_API_KEY or IG_COOKIES_B64 on the server. "
                     f"(yt-dlp: {ydl_exc})"
                 ) from ydl_exc
+            if is_tiktok_url(norm_source):
+                from .context_dev import has_context_dev_key, scrape_tiktok_video
+
+                if has_context_dev_key():
+                    try:
+                        tt_info = scrape_tiktok_video(norm_source)
+                        if tt_info:
+                            return VideoMetadata(
+                                source=norm_source,
+                                title=tt_info["title"],
+                                is_url=True,
+                                channel=tt_info.get("channel"),
+                                duration_seconds=tt_info.get("duration_seconds"),
+                                video_id=tt_info.get("video_id"),
+                                extractor="TikTok",
+                                webpage_url=tt_info.get("webpage_url") or norm_source,
+                            )
+                    except Exception:
+                        pass
             if is_twitter_url(norm_source):
                 tw_info = _extract_twitter_public_info(norm_source)
                 if tw_info:
@@ -604,15 +665,36 @@ def prepare_audio(source: str, work_dir: Path, *, copy_local: bool = False) -> P
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     ydl.download([norm_source])
             except Exception as ydl_exc:
-                if is_instagram_url(norm_source) or is_twitter_url(norm_source):
-                    pub_info = (
-                        _extract_instagram_public_info(norm_source)
-                        if is_instagram_url(norm_source)
-                        else _extract_twitter_public_info(norm_source)
-                    )
+                if is_instagram_url(norm_source) or is_twitter_url(norm_source) or is_tiktok_url(norm_source):
+                    pub_info = None
+                    if is_instagram_url(norm_source):
+                        from .context_dev import has_context_dev_key, scrape_instagram_post
+
+                        if has_context_dev_key():
+                            try:
+                                pub_info = scrape_instagram_post(norm_source)
+                            except Exception:
+                                pub_info = None
+                        if not pub_info:
+                            pub_info = _extract_instagram_public_info(norm_source)
+                    elif is_tiktok_url(norm_source):
+                        from .context_dev import has_context_dev_key, scrape_tiktok_video
+
+                        if has_context_dev_key():
+                            try:
+                                pub_info = scrape_tiktok_video(norm_source)
+                            except Exception:
+                                pub_info = None
+                    else:
+                        pub_info = _extract_twitter_public_info(norm_source)
+
                     if pub_info and pub_info.get("video_url"):
                         dest = work_dir / "audio.mp4"
-                        ref = "https://www.instagram.com/" if is_instagram_url(norm_source) else "https://x.com/"
+                        ref = (
+                            "https://www.instagram.com/"
+                            if is_instagram_url(norm_source)
+                            else ("https://www.tiktok.com/" if is_tiktok_url(norm_source) else "https://x.com/")
+                        )
                         with requests.get(
                             pub_info["video_url"],
                             headers={"User-Agent": _BROWSER_UA, "Referer": ref},
@@ -629,7 +711,7 @@ def prepare_audio(source: str, work_dir: Path, *, copy_local: bool = False) -> P
                     if is_instagram_url(norm_source):
                         raise RuntimeError(
                             "Could not download this Instagram Reel (it may be private or rate-limited on this IP). "
-                            "Set IG_COOKIES_B64 for authenticated Reel downloads or run locally. "
+                            "Configure CONTEXT_DEV_API_KEY or IG_COOKIES_B64 on the server, or run locally. "
                             f"(yt-dlp: {ydl_exc})"
                         ) from ydl_exc
                 raise

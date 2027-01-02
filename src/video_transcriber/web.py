@@ -32,6 +32,7 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
+from .context_dev import ContextDevError, has_context_dev_key, scrape_webpage_or_pdf
 from .formatters import (
     format_timestamp,
     render_json,
@@ -747,6 +748,7 @@ def create_app(
                 "compute_type": best_compute,
                 "ocr_engine": detect_ocr_engine(),
                 "cloud_stt": detect_cloud_stt_provider(),
+                "context_dev_configured": has_context_dev_key(),
                 "serverless": is_serverless,
                 "cpu_count": os.cpu_count() or 4,
                 "recommended_model": "turbo",
@@ -1912,10 +1914,109 @@ def create_app(
             headers=_CORS_HEADERS,
         )
 
+    async def api_scrape_webpage(request: Request) -> Response:
+        """Server-only Context.dev Scrape endpoint: webpage/article/PDF -> Markdown + deterministic Skills."""
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=_CORS_HEADERS)
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400, headers=_CORS_HEADERS)
+        if not isinstance(body, dict) or not str(body.get("url") or "").strip():
+            return JSONResponse(
+                {"error": "Field 'url' (public http/https webpage or PDF URL) is required."},
+                status_code=400,
+                headers=_CORS_HEADERS,
+            )
+
+        url = str(body["url"]).strip()
+        main_content_only = bool(body.get("main_content_only", True))
+        include_skills = bool(body.get("include_skills", True))
+        save_to_library = bool(body.get("save_to_library", True))
+        try:
+            max_skills = int(body.get("max_skills") or 0)
+            start_page = int(body["start_page"]) if body.get("start_page") is not None else None
+            end_page = int(body["end_page"]) if body.get("end_page") is not None else None
+        except (TypeError, ValueError):
+            return JSONResponse(
+                {"error": "max_skills, start_page, and end_page must be integers."},
+                status_code=400,
+                headers=_CORS_HEADERS,
+            )
+
+        try:
+            result = await asyncio.to_thread(
+                scrape_webpage_or_pdf,
+                url,
+                main_content_only=main_content_only,
+                start_page=start_page,
+                end_page=end_page,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400, headers=_CORS_HEADERS)
+        except ContextDevError as exc:
+            status = exc.status_code if exc.status_code in {400, 401, 403, 404, 408, 422, 429, 502, 503, 504} else 502
+            return JSONResponse(
+                {
+                    "error": str(exc),
+                    "error_code": exc.error_code,
+                    "request_id": exc.request_id,
+                },
+                status_code=status,
+                headers=_CORS_HEADERS,
+            )
+
+        folder_name = slugify(result.metadata.title or "webpage")
+        out_dir = base_dir / folder_name
+        if save_to_library:
+            write_outputs(result, out_dir, ("md", "txt", "json"))
+
+        skills_payload: list[dict[str, Any]] = []
+        index_markdown = ""
+        if include_skills:
+            bundle = await asyncio.to_thread(
+                extract_skills,
+                result,
+                max_skills=max_skills,
+                memory_path=naming_memory_path,
+            )
+            if save_to_library:
+                write_skill_bundle(bundle, out_dir / "skills")
+            index_markdown = bundle.index_markdown
+            skills_payload = [
+                {
+                    "slug": sk.slug,
+                    "filename": sk.filename,
+                    "title": sk.title,
+                    "description": sk.description,
+                    "word_count": sk.word_count,
+                    "keywords": sk.keywords,
+                    "markdown": sk.markdown,
+                }
+                for sk in bundle.skills
+            ]
+
+        return JSONResponse(
+            {
+                "slug": folder_name,
+                "metadata": result.metadata.to_dict(),
+                "method": result.method,
+                "word_count": len(result.full_text.split()),
+                "markdown": render_markdown(result),
+                "txt": render_text(result),
+                "json": json.loads(render_json(result)),
+                "skill_count": len(skills_payload),
+                "index_markdown": index_markdown,
+                "skills": skills_payload,
+            },
+            headers=_CORS_HEADERS,
+        )
+
     routes = [
         Route("/", index, methods=["GET"]),
         Route("/mcp", mcp_http_endpoint, methods=["GET", "POST", "OPTIONS"]),
         Route("/api/v1/transcribe", api_v1_transcribe, methods=["POST", "OPTIONS"]),
+        Route("/api/scrape", api_scrape_webpage, methods=["POST", "OPTIONS"]),
         Route("/login", login_page, methods=["GET"]),
         Route("/api/auth/login", auth_login, methods=["POST"]),
         Route("/api/auth/logout", auth_logout, methods=["POST"]),

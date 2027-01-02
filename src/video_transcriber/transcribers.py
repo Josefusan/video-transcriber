@@ -25,6 +25,11 @@ import requests
 import yt_dlp
 from youtube_transcript_api import YouTubeTranscriptApi
 
+from .context_dev import (
+    has_context_dev_key,
+    scrape_webpage_or_pdf,
+    scrape_youtube_transcript,
+)
 from .models import TranscriptResult, TranscriptSegment, VideoMetadata
 from .ocr import extract_text_from_image
 from .sources import (
@@ -33,7 +38,10 @@ from .sources import (
     is_direct_media_url,
     is_image_source,
     is_instagram_url,
+    is_pdf_url,
+    is_tiktok_url,
     is_twitter_url,
+    is_url,
     normalize_instagram_url,
     normalize_twitter_url,
     prepare_audio,
@@ -1018,13 +1026,28 @@ def transcribe_video(
             log=logger,
         )
 
+    if is_pdf_url(source):
+        logger(f"PDF document URL detected; scraping via Context.dev: {source}")
+        return scrape_webpage_or_pdf(source)
+
     if is_instagram_url(source):
         source = normalize_instagram_url(source)
     elif is_twitter_url(source):
         source = normalize_twitter_url(source)
 
     logger(f"Inspecting source: {source}")
-    metadata: VideoMetadata = get_video_metadata(source)
+    try:
+        metadata: VideoMetadata = get_video_metadata(source)
+    except Exception as meta_exc:
+        if is_url(source) and "unsupported url" in str(meta_exc).lower():
+            if has_context_dev_key():
+                logger("Non-video webpage detected; scraping clean Markdown via Context.dev...")
+                return scrape_webpage_or_pdf(source)
+            raise RuntimeError(
+                "This URL is a webpage/article (not a supported video stream). "
+                "Set CONTEXT_DEV_API_KEY on the server to scrape webpages and PDFs into Markdown & Skills."
+            ) from meta_exc
+        raise
     logger(f"Title: {metadata.title}")
     if metadata.duration_seconds:
         mins, secs = divmod(int(metadata.duration_seconds), 60)
@@ -1058,19 +1081,45 @@ def transcribe_video(
                     model=None,
                 )
             except Exception as exc:
+                if has_context_dev_key():
+                    try:
+                        logger("YouTube direct captions unavailable; checking Context.dev YouTube transcription...")
+                        c_segs, c_lang = scrape_youtube_transcript(source)
+                        if c_segs:
+                            logger(
+                                f"Fetched {len(c_segs)} YouTube transcript segments via Context.dev [{c_lang}]."
+                            )
+                            return TranscriptResult(
+                                metadata=metadata,
+                                segments=c_segs,
+                                method="context-dev-youtube",
+                                language=c_lang,
+                                model=None,
+                            )
+                    except Exception as ctx_exc:
+                        logger(f"Context.dev YouTube fallback skipped ({ctx_exc}).")
                 if mode == "captions":
                     raise RuntimeError(f"Failed to fetch YouTube captions: {exc}") from exc
                 logger(f"YouTube captions unavailable ({exc}); falling back to Whisper.")
-        elif is_direct_media_url(source) or is_instagram_url(source) or is_twitter_url(source):
+        elif (
+            is_direct_media_url(source)
+            or is_instagram_url(source)
+            or is_twitter_url(source)
+            or is_tiktok_url(source)
+        ):
             if mode == "captions":
                 raise RuntimeError(
-                    "Captions mode is not supported for Instagram Reels, X/Twitter videos, or direct media URLs. "
+                    "Captions mode is not supported for Instagram Reels, TikTok, X/Twitter videos, or direct media URLs. "
                     "Use Auto or Whisper mode."
                 )
             kind_label = (
                 "Instagram Reel"
                 if is_instagram_url(source)
-                else ("X/Twitter video" if is_twitter_url(source) else "Direct media URL")
+                else (
+                    "TikTok video"
+                    if is_tiktok_url(source)
+                    else ("X/Twitter video" if is_twitter_url(source) else "Direct media URL")
+                )
             )
             logger(f"{kind_label} detected; proceeding directly to Whisper transcription.")
         else:

@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover - lightweight serverless fallback
         def run(self, *args: Any, **kwargs: Any) -> None:
             raise RuntimeError("Install the 'mcp' package to run stdio/SSE transport.")
 
+from .context_dev import scrape_webpage_or_pdf
 from .formatters import (
     format_timestamp,
     render_json,
@@ -463,6 +464,75 @@ def extract_text_and_skills_from_images(
 
 
 @mcp.tool()
+def scrape_webpage_to_skills(
+    url: str,
+    main_content_only: bool = True,
+    start_page: int | None = None,
+    end_page: int | None = None,
+    include_skills: bool = True,
+    max_skills: int = 0,
+    save_to_library: bool = False,
+) -> dict[str, Any]:
+    """Scrape any public webpage, article, or PDF URL via Context.dev into clean Markdown, txt, JSON, and context-named .md skills.
+
+    Requires CONTEXT_DEV_API_KEY in the server environment.
+
+    Args:
+        url: Public http/https webpage, article, docs, or PDF URL.
+        main_content_only: Strip navigation/ads/footers on webpages (default: True).
+        start_page: Optional 1-indexed start page for PDF URLs.
+        end_page: Optional 1-indexed end page for PDF URLs.
+        include_skills: Deterministically parse the Markdown into context-named .md skills (default: True).
+        max_skills: Max number of skills (0 = all).
+        save_to_library: Save to the local transcripts library (default: False).
+    """
+    base_dir = _default_transcripts_dir()
+    with contextlib.redirect_stdout(sys.stderr):
+        result = scrape_webpage_or_pdf(
+            url,
+            main_content_only=main_content_only,
+            start_page=start_page,
+            end_page=end_page,
+        )
+        folder_name = slugify(result.metadata.title or "webpage")
+        out_dir = base_dir / folder_name
+        saved_files: dict[str, str] = {}
+        if save_to_library:
+            written = write_outputs(result, out_dir, ["md", "txt", "json"])
+            saved_files = {fmt: str(p) for fmt, p in written.items()}
+
+        skills_list: list[dict[str, Any]] = []
+        skill_files: dict[str, str] = {}
+        index_markdown = ""
+        if include_skills:
+            bundle = _extract_skills(
+                result,
+                max_skills=max_skills,
+                memory_path=_naming_memory_path(base_dir),
+            )
+            index_markdown = bundle.index_markdown
+            skills_list = [_skill_to_payload(sk, include_markdown=True) for sk in bundle.skills]
+            if save_to_library:
+                written_skills = write_skill_bundle(bundle, out_dir / "skills")
+                skill_files = {name: str(p) for name, p in written_skills.items()}
+
+    return {
+        "slug": folder_name,
+        "metadata": result.metadata.to_dict(),
+        "method": result.method,
+        "word_count": len(result.full_text.split()),
+        "txt": render_text(result),
+        "md": render_markdown(result),
+        "json": json.loads(render_json(result)),
+        "skill_count": len(skills_list),
+        "index_markdown": index_markdown,
+        "skills": skills_list,
+        "saved_files": saved_files,
+        "skill_files": skill_files,
+    }
+
+
+@mcp.tool()
 def list_library_transcripts(transcripts_dir: str | None = None) -> dict[str, Any]:
     """List all saved transcripts, folders, and pinned chats in the Video Transcriber library.
 
@@ -684,6 +754,23 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "scrape_webpage_to_skills",
+        "description": "Scrape any public webpage, article, or PDF URL via Context.dev into clean Markdown, txt, JSON, and deterministic context-named skill .md files (requires server CONTEXT_DEV_API_KEY).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Public http/https webpage or PDF URL."},
+                "main_content_only": {"type": "boolean", "default": True},
+                "start_page": {"type": ["integer", "null"]},
+                "end_page": {"type": ["integer", "null"]},
+                "include_skills": {"type": "boolean", "default": True},
+                "max_skills": {"type": "integer", "default": 0},
+                "save_to_library": {"type": "boolean", "default": False},
+            },
+            "required": ["url"],
+        },
+    },
+    {
         "name": "list_library_transcripts",
         "description": "List all saved transcripts, folders, and pinned chats in the Video Transcriber library.",
         "inputSchema": {
@@ -732,6 +819,7 @@ MCP_TOOL_HANDLERS: dict[str, Any] = {
     "save_transcript_files": save_transcript_files,
     "extract_skills_from_transcript": extract_skills_from_transcript,
     "extract_text_and_skills_from_images": extract_text_and_skills_from_images,
+    "scrape_webpage_to_skills": scrape_webpage_to_skills,
     "list_library_transcripts": list_library_transcripts,
     "get_saved_transcript": get_saved_transcript,
     "search_library_transcripts": search_library_transcripts,

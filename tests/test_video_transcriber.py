@@ -986,3 +986,261 @@ def test_twitter_x_video_url_parsing() -> None:
         normalize_twitter_url("https://twitter.com/user/status/1876543210987654321?s=46")
         == "https://x.com/i/status/1876543210987654321"
     )
+
+
+def test_context_dev_scrape_webpage_pdf_social_and_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from video_transcriber import context_dev
+    from video_transcriber.web import create_app
+
+    # 1. Missing key is rejected cleanly with 503 and never leaks secrets
+    monkeypatch.delenv("CONTEXT_DEV_API_KEY", raising=False)
+    assert context_dev.has_context_dev_key() is False
+    with pytest.raises(context_dev.ContextDevError) as exc_info:
+        context_dev.scrape_webpage_or_pdf("https://example.com/guide")
+    assert exc_info.value.error_code == "MISSING_API_KEY"
+    assert exc_info.value.status_code == 503
+
+    # 2. Invalid/private URLs rejected before making any network call
+    for bad_url in ("", "not-a-url", "ftp://example.com/a", "http://127.0.0.1:8420/admin", "http://10.0.0.1/x"):
+        with pytest.raises(ValueError):
+            context_dev.validate_public_http_url(bad_url)
+
+    # Configure fake server-only key (must never appear in responses or error text)
+    fake_secret = "ctxt_secret_never_leak_999"
+    monkeypatch.setenv("CONTEXT_DEV_API_KEY", fake_secret)
+    assert context_dev.has_context_dev_key() is True
+
+    calls: list[dict] = []
+
+    class _MockResp:
+        def __init__(self, status_code: int, payload: dict, headers: dict | None = None):
+            self.status_code = status_code
+            self.ok = 200 <= status_code < 300
+            self._payload = payload
+            self.headers = headers or {}
+
+        def json(self):
+            return self._payload
+
+    def _fake_post(url, headers=None, json=None, timeout=None):
+        assert url == "https://api.context.dev/v1/web/scrape"
+        assert headers["Authorization"] == f"Bearer {fake_secret}"
+        calls.append(json)
+        target = json["url"]
+        parse_parser = (json.get("parseParams") or {}).get("parser")
+
+        if parse_parser == "instagram-post":
+            return _MockResp(
+                200,
+                {
+                    "parsed": {
+                        "type": "instagram-post",
+                        "requested": True,
+                        "success": True,
+                        "data": {
+                            "id": "123",
+                            "shortcode": "DeckcQnA23l",
+                            "url": target,
+                            "type": "reel",
+                            "caption": "AI Agents Cold Email Playbook",
+                            "owner": {"id": "1", "username": "machina_ai"},
+                            "video_duration_seconds": 42.0,
+                            "video_url": "https://cdn.example.com/reel.mp4",
+                            "thumbnail_url": "https://cdn.example.com/thumb.jpg",
+                        },
+                    }
+                },
+            )
+        if parse_parser == "tiktok-video":
+            return _MockResp(
+                200,
+                {
+                    "parsed": {
+                        "type": "tiktok-video",
+                        "requested": True,
+                        "success": True,
+                        "data": {
+                            "id": "998877",
+                            "url": target,
+                            "type": "video",
+                            "caption": "How to build AI workflows",
+                            "author": {"id": "2", "username": "builder"},
+                            "video_duration_seconds": 28.5,
+                            "video_url": "https://cdn.example.com/tiktok.mp4",
+                            "image_urls": [],
+                        },
+                    }
+                },
+            )
+        if "youtube.com" in target:
+            return _MockResp(
+                200,
+                {
+                    "metadata": {"title": "Demo YT", "language": "en"},
+                    "markdown": {
+                        "requested": True,
+                        "success": True,
+                        "data": "# Demo YT\n\n[00:00] Welcome to the cold email breakdown.\n[00:15] Buy secondary domains on Porkbun first.\n[00:35] Keep bounce rates below 1 percent.",
+                    },
+                },
+            )
+        if "scanned.pdf" in target:
+            pdf_opts = ((json.get("sharedParams") or {}).get("parsers") or {}).get("pdf") or {}
+            if pdf_opts.get("ocr") != "auto":
+                return _MockResp(
+                    200,
+                    {
+                        "markdown": {
+                            "requested": True,
+                            "success": False,
+                            "data": None,
+                            "error_code": "PDF_IMAGES_ONLY",
+                            "message": "PDF has no text layer.",
+                        }
+                    },
+                )
+            return _MockResp(
+                200,
+                {
+                    "metadata": {"title": "Scanned Guide"},
+                    "markdown": {
+                        "requested": True,
+                        "success": True,
+                        "data": "# Scanned Guide\n\nStep 1: Warm up inboxes for 14 days.\n\nStep 2: Verify leads before sending.",
+                    },
+                },
+            )
+        if "empty.example.com" in target:
+            return _MockResp(200, {"markdown": {"requested": True, "success": True, "data": "   "}})
+        if "ratelimit.example.com" in target:
+            return _MockResp(
+                429,
+                {"error_code": "RATE_LIMITED", "message": "Slow down"},
+                headers={"Retry-After": "30"},
+            )
+        return _MockResp(
+            200,
+            {
+                "url": target,
+                "metadata": {"title": "2027 Outbound Playbook", "language": "en"},
+                "markdown": {
+                    "requested": True,
+                    "success": True,
+                    "data": (
+                        "# 2027 Outbound Playbook\n\n"
+                        "## Domain Warmup & Deliverability\n\n"
+                        "Always buy secondary .com domains on Porkbun and warm up each inbox for 14 days before sending campaigns.\n\n"
+                        "## Lead Verification & Reply Handling\n\n"
+                        "Verify every contact list to keep bounce rates under 1 percent and answer positive replies within 5 minutes."
+                    ),
+                },
+            },
+        )
+
+    monkeypatch.setattr(context_dev.requests, "post", _fake_post)
+
+    # 3. Pre-built Instagram & TikTok parsers match official schema
+    ig = context_dev.scrape_instagram_post("https://www.instagram.com/reel/DeckcQnA23l/")
+    assert ig["video_url"] == "https://cdn.example.com/reel.mp4"
+    assert ig["channel"] == "@machina_ai"
+    assert ig["duration_seconds"] == 42.0
+
+    tt = context_dev.scrape_tiktok_video("https://www.tiktok.com/@builder/video/998877")
+    assert tt["video_url"] == "https://cdn.example.com/tiktok.mp4"
+    assert tt["channel"] == "@builder"
+
+    # 4. YouTube markdown transcript extraction
+    yt_segs, yt_lang = context_dev.scrape_youtube_transcript("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert len(yt_segs) == 3
+    assert yt_lang == "en"
+    assert "Porkbun" in yt_segs[1].text
+
+    # 5. Scanned PDF automatically retries with pdf.ocr = "auto"
+    pdf_res = context_dev.scrape_webpage_or_pdf("https://example.com/scanned.pdf", start_page=1, end_page=3)
+    assert pdf_res.metadata.extractor == "context-dev-pdf"
+    assert "Warm up inboxes" in pdf_res.full_text
+
+    # 6. Empty content & 429 rate-limit error handling (and never leaks API key)
+    with pytest.raises(context_dev.ContextDevError) as empty_exc:
+        context_dev.scrape_webpage_or_pdf("https://empty.example.com/blank")
+    assert empty_exc.value.error_code == "EMPTY_CONTENT"
+    assert fake_secret not in str(empty_exc.value)
+
+    with pytest.raises(context_dev.ContextDevError) as rl_exc:
+        context_dev.scrape_webpage_or_pdf("https://ratelimit.example.com/page")
+    assert rl_exc.value.status_code == 429
+    assert "30s" in str(rl_exc.value)
+    assert fake_secret not in str(rl_exc.value)
+
+    # 7. End-to-end POST /api/scrape & /api/capabilities ASGI test (zero secret leakage)
+    app = create_app(transcripts_dir=tmp_path)
+
+    async def req(method: str, path: str, payload: dict | None = None) -> tuple[int, bytes]:
+        body_bytes = json.dumps(payload).encode() if payload is not None else b""
+        headers = [(b"content-type", b"application/json")] if payload is not None else []
+        sent = False
+        done = asyncio.Event()
+
+        async def receive():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            await done.wait()
+            return {"type": "http.disconnect"}
+
+        status_code = 0
+        chunks: list[bytes] = []
+
+        async def send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            elif message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    done.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8420),
+        }
+        await app(scope, receive, send)
+        return status_code, b"".join(chunks)
+
+    code, cap_raw = asyncio.run(req("GET", "/api/capabilities"))
+    assert code == 200
+    assert fake_secret.encode() not in cap_raw
+    assert json.loads(cap_raw)["context_dev_configured"] is True
+
+    code, bad_raw = asyncio.run(req("POST", "/api/scrape", {"url": "http://127.0.0.1/nope"}))
+    assert code == 400
+
+    code, ok_raw = asyncio.run(
+        req(
+            "POST",
+            "/api/scrape",
+            {"url": "https://example.com/playbook", "include_skills": True, "save_to_library": True},
+        )
+    )
+    assert code == 200
+    assert fake_secret.encode() not in ok_raw
+    ok_data = json.loads(ok_raw)
+    assert ok_data["metadata"]["title"] == "2027 Outbound Playbook"
+    assert ok_data["skill_count"] >= 1
+    assert ok_data["skills"][0]["filename"].endswith(".md")
+    assert (tmp_path / ok_data["slug"] / "transcript.md").exists()
