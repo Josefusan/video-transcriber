@@ -32,17 +32,49 @@ class ContextDevError(RuntimeError):
         self.request_id = request_id
 
 
+def _load_dotenv_key(var_name: str = "CONTEXT_DEV_API_KEY") -> str:
+    """Read a server-only key from process env or a local gitignored .env file."""
+    direct = (os.environ.get(var_name) or "").strip()
+    if direct:
+        return direct
+    candidates = [
+        Path.cwd() / ".env",
+        Path(__file__).resolve().parents[2] / ".env",
+    ]
+    seen: set[Path] = set()
+    for env_path in candidates:
+        resolved = env_path.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            for raw_line in resolved.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                k, _, v = line.partition("=")
+                if k.strip() == var_name:
+                    val = v.strip().strip('"').strip("'").strip()
+                    if val:
+                        return val
+        except OSError:
+            continue
+    return ""
+
+
 def has_context_dev_key() -> bool:
-    """Return True if CONTEXT_DEV_API_KEY is configured in the server environment."""
-    return bool((os.environ.get("CONTEXT_DEV_API_KEY") or "").strip())
+    """Return True if CONTEXT_DEV_API_KEY is configured in the server environment or local .env."""
+    return bool(_load_dotenv_key("CONTEXT_DEV_API_KEY"))
 
 
 def _get_api_key() -> str:
-    key = (os.environ.get("CONTEXT_DEV_API_KEY") or "").strip()
+    key = _load_dotenv_key("CONTEXT_DEV_API_KEY")
     if not key:
         raise ContextDevError(
             "CONTEXT_DEV_API_KEY is not configured on the server. "
-            "Set CONTEXT_DEV_API_KEY in your local shell/LaunchAgent environment, "
+            "Set CONTEXT_DEV_API_KEY in video-transcriber/.env (gitignored), "
             "Railway Variables, or Vercel Project Settings → Environment Variables.",
             status_code=503,
             error_code="MISSING_API_KEY",

@@ -999,11 +999,17 @@ def test_context_dev_scrape_webpage_pdf_social_and_errors(
 
     # 1. Missing key is rejected cleanly with 503 and never leaks secrets
     monkeypatch.delenv("CONTEXT_DEV_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
     assert context_dev.has_context_dev_key() is False
     with pytest.raises(context_dev.ContextDevError) as exc_info:
         context_dev.scrape_webpage_or_pdf("https://example.com/guide")
     assert exc_info.value.error_code == "MISSING_API_KEY"
     assert exc_info.value.status_code == 503
+
+    # Local gitignored .env fallback loads key without needing XML plist edits
+    (tmp_path / ".env").write_text('CONTEXT_DEV_API_KEY="ctxt_secret_from_dotenv"\n', encoding="utf-8")
+    assert context_dev.has_context_dev_key() is True
+    (tmp_path / ".env").unlink()
 
     # 2. Invalid/private URLs rejected before making any network call
     for bad_url in ("", "not-a-url", "ftp://example.com/a", "http://127.0.0.1:8420/admin", "http://10.0.0.1/x"):
